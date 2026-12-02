@@ -54,6 +54,9 @@ __FBSDID("$FreeBSD$");
 
 #include <dev/usb/usb.h>
 #include <dev/usb/usbdi.h>
+#include <dev/usb/usb_core.h>
+#include <dev/usb/usb_busdma.h>
+#include <dev/usb/usb_transfer.h>
 #include "usbdevs.h"
 
 #include <dev/athn/athnreg.h>
@@ -237,7 +240,7 @@ void		athn_usb_data_rx_callback(struct usb_xfer *, usb_error_t);
 void		athn_usb_data_tx_callback(struct usb_xfer *, usb_error_t);
 void		athn_usb_intr_rx_callback(struct usb_xfer *, usb_error_t);
 int		athn_usb_raw_xmit(struct ieee80211_node *, struct mbuf *, const struct ieee80211_bpf_params *);
-static void	athn_usb_shutdown(struct athn_usb_softc *);
+static void	athn_usb_reboot(struct athn_usb_softc *);
 int		athn_reset_power_on(struct athn_softc *sc);
 void		athn_stop_tx_dma(struct athn_softc *sc, int qid);
 void		athn_usb_tx_freebuf(struct athn_usb_softc *, struct athn_usb_tx_data *);
@@ -302,6 +305,18 @@ static const STRUCT_USB_HOST_ID athn_devs[] = {
 };
 
 #define ATHN_CONFIG_INDEX	0
+
+/*
+ * Set once AR_FW_DOWNLOAD_COMP has been accepted, i.e. our firmware is
+ * executing on the target and must be rebooted away on detach.
+ * XXX move next to ATHN_USB_FLAG_AR7010 in if_athn_usb.h
+ */
+#define ATHN_USB_FLAG_FW_RUNNING	0x02
+/* Target put in FULL_SLEEP (AR_RC = AHB|HOSTIF); register access now wedges it. */
+#define ATHN_USB_FLAG_HW_ASLEEP		0x04
+
+/* Magic word the firmware treats as "reboot to ROM bootloader". */
+#define ATHN_USB_REBOOT_CMD		0xffffffff
 
 /* Some devices allow 2 extra Rx bulk outputs */
 static const struct usb_config athn_config_common[ATHN_N_TRANSFERS] = {
@@ -391,7 +406,10 @@ athn_usb_data_rx_callback(struct usb_xfer *xfer, usb_error_t error)
 		// Here we already have data->buf populated
 		// So I will print it out here so we can look at the contents.
 		// There are magic bytes that we should see after the first 2 bytes.
-		athn_usb_rxeof(data, actlen, &ml);
+		/* RX_DATA is polled from firmware boot on (like Linux). do not
+		 * hand anything to net80211 before the interface is running. */
+		if (sc->sc_running)
+			athn_usb_rxeof(data, actlen, &ml);
 		STAILQ_INSERT_TAIL(&usc->usc_rx_inactive, data, next);
 
 		/* XXX Fall through */
@@ -533,6 +551,10 @@ athn_usb_intr_tx_callback(struct usb_xfer *xfer, usb_error_t error)
 //		usbd_transfer_submit(xfer);
 		break;
 	default: /* Error */
+		if (error != USB_ERR_CANCELLED)
+			device_printf(usc->sc_sc.sc_dev,
+			    "intr tx error: %s (len %d)\n",
+			    usbd_errstr(error), data->buflen);
 		break;
 	}
 
@@ -641,242 +663,83 @@ fail:
 	return (ENXIO);
 }
 
-/* Very tailored to AR9271 */
+/*
+ * Put the target into full sleep before the reboot word when the interface
+ * was never brought up (so athn_usb_stop() will not run). Linux always leaves
+ * the chip in FULL_SLEEP (AR_RC = AHB|HOSTIF) before ath9k_hif_usb_reboot():
+ * via ath9k_htc_stop() if the interface was up, and via ath9k_hw_deinit()
+ * -> ath9k_hw_setpower(FULL_SLEEP) otherwise. Mirror the latter only:
+ * the WMI DISABLE_INTR/DRAIN_TXQ_ALL/STOP_RECV + reset sequence of the "up"
+ * path made the firmware stall here (replies > 1 s late, EP4 TX timeout).
+ */
 static void
-athn_usb_shutdown(struct athn_usb_softc *usc)
+athn_usb_powerdown(struct athn_softc *sc)
 {
-	struct athn_softc *sc = &usc->sc_sc;
-//	struct ieee80211com *ic = &sc->sc_ic;
-	int ntries;
-//	uint32_t val;
-//	uint32_t id1;
-	int qid;
+	struct athn_usb_softc *usc = (struct athn_usb_softc *)sc;
 
+	if (sc->sc_attached == 0 || (usc->flags & ATHN_USB_FLAG_HW_ASLEEP))
+		return;
+
+	ATHN_LOCK(sc);
 	/*
-	 * Disable interrupts at the MAC
-	 * Mask all MAC interrupts
-	 * Clear pending causes
-	 * Prevent firmware -> Host signaling
+	 * Same hardware power-down as athn_usb_stop()
+	 * (ath9k_hw_phy_disable + ath9k_hw_disable + FULL_SLEEP)
+	 * minus the WMI DRAIN/STOP_RECV commands, which stall a
+	 * never-started target. The chip is asleep after attach,
+	 * so wake it first. Quit if it will not wake.
 	 */
-	// Mask all interrupts
-	ATHN_LOCK(sc);
-	AR_WRITE(sc, AR_IER, AR_IER_DISABLE);
-	AR_WRITE(sc, AR_INTR_ASYNC_ENABLE, 0);
-	AR_WRITE(sc, AR_INTR_SYNC_ENABLE, 0);
-
-	AR_WRITE(sc, AR_INTR_ASYNC_CAUSE, 0xffffffff);
-	AR_WRITE(sc, AR_INTR_SYNC_CAUSE, 0xffffffff);
-
-	AR_WRITE_BARRIER(sc);
+	if (athn_set_power_awake(sc) == 0) {
+		athn_reset(sc, 0);
+		athn_init_pll(sc, NULL);
+		(void)athn_set_power_awake(sc);
+		athn_reset(sc, 1);
+		athn_init_pll(sc, NULL);
+	} else
+		device_printf(sc->sc_dev, "powerdown: target did not wake\n");
+	athn_set_power_sleep(sc);
+	usc->flags |= ATHN_USB_FLAG_HW_ASLEEP;
 	ATHN_UNLOCK(sc);
 
-	/*
-	 * Clear Rx enable bit
-	 * Waits for Rx DMA idle
-	 */
-	/* Disable RX */
-	ATHN_LOCK(sc);
-	AR_WRITE(sc, AR_CR, AR_CR_RXD);
-	ATHN_UNLOCK(sc);
-
-	/* Wait for RX DMA to go idle */
-	for (ntries = 0; ntries < 1000; ntries++) {
-		ATHN_LOCK(sc);
-		if (!(AR_READ(sc, AR_CR) & AR_CR_RXE)) {
-			printf("Good, exiting loop!\n");
-			ATHN_UNLOCK(sc);
-			break;
-		}
-		ATHN_UNLOCK(sc);
-		DELAY(10);
-	}
-	if (ntries == 1000) {
-		printf("Didn't break from loop, bad\n");
-	}
-	/* Firmware cannot push frames or descriptors. */
-//////////////////////////
-
-	// Abort and fully shutdown Tx DMA
-	// Linux equivalent is ath9k_hw_abort_tx_dma
-
-	ATHN_LOCK(sc);
-	for(qid=0;qid < ATHN_QID_COUNT;qid++) {
-		athn_stop_tx_dma(sc, qid);
-	}
-	ATHN_UNLOCK(sc);
-
-
-///
-
-	// Step 2.5 - Disable PLL
-//	ATHN_LOCK(sc);
-//	AR_WRITE(sc, AR_RTC_PLL_CONTROL, 0x0);
-//	AR_WRITE_BARRIER(sc);
-//	ATHN_UNLOCK(sc);
-
-//////////////////////////
-	// Step 3
-
-	// Now full sleep - ath9k_hw_setpower with ATH9k_PM_FULL_SLEEP
-	// Force wake I guess
-	ATHN_LOCK(sc);
-	AR_WRITE(sc, AR_RTC_FORCE_WAKE, AR_RTC_FORCE_WAKE_EN | AR_RTC_FORCE_WAKE_ON_INT);
-	AR_WRITE_BARRIER(sc);
-	ATHN_UNLOCK(sc);
-
-	// Disable Mac Explicitly
-	ATHN_LOCK(sc);
-	AR_WRITE(sc, AR_CR, AR_CR_RXD);
-	AR_WRITE_BARRIER(sc);
-	ATHN_UNLOCK(sc);
-
-	// Full sleep
-	ATHN_LOCK(sc);
-	AR_WRITE(sc, AR_RTC_RC, AR_RTC_RC_MAC_WARM);
-	AR_WRITE_BARRIER(sc);
-	ATHN_UNLOCK(sc);
-	DELAY(50);
-
-	// Commit sleep
-	ATHN_LOCK(sc);
-	AR_WRITE(sc, AR_RTC_RC, 0);
-	AR_WRITE_BARRIER(sc);
-	ATHN_UNLOCK(sc);
-
-	// Release force wake
-	ATHN_LOCK(sc);
-	AR_WRITE(sc, AR_RTC_FORCE_WAKE, 0);
-	AR_WRITE_BARRIER(sc);
-	ATHN_UNLOCK(sc);
-
-	for(ntries = 0; ntries < 1000; ntries++) {
-		ATHN_LOCK(sc);
-		if (!(AR_READ(sc, AR_RTC_STATUS) & AR_RTC_STATUS_ON)) {
-			printf("Break at Rx poll loop, good!\n");
-			ATHN_UNLOCK(sc);
-			break;
-		}
-		ATHN_UNLOCK(sc);
-		DELAY(10);
-	}
-	if (ntries == 1000)
-		printf("RTC failed to enter full sleep, device needs power cycle\n");
-
-
-//// Step 4
-	// Equivalent of ATH9k_RESET_COLD
-	ATHN_LOCK(sc);
-	AR_WRITE(sc, AR_RC, AR_RC_AHB | AR_RC_HOSTIF);
-	AR_WRITE_BARRIER(sc);
-	ATHN_UNLOCK(sc);
-	DELAY(50);
-
-	ATHN_LOCK(sc);
-	AR_WRITE(sc, AR_RC, AR_RC_AHB);
-	AR_WRITE_BARRIER(sc);
-	ATHN_UNLOCK(sc);
-
-	// Flush posted writes
-	ATHN_LOCK(sc);
-	(void)AR_READ(sc, AR_RC);
-	ATHN_UNLOCK(sc);
-
-	return;
+	device_printf(sc->sc_dev, "target powered down before reboot\n");
+}
 
 /*
-	// Turn the device on (needed for state changes)
-	ATHN_LOCK(sc);
-	if (athn_reset_power_on(sc)) {
-		printf("athn_reset_power_on failure, exiting.\n");
-		goto error;
+ * Reset the data toggle of every pipe on both sides before talking to the
+ * target. The 0xffffffff reboot word does not reset the AR9271's USB core
+ * (_fw_usb_suspend_reboot() only resets the USB DMA and jumps to boot), so
+ * the device keeps its endpoint toggles across a driver reload, while
+ * FreeBSD's xHCI driver reconfigures the endpoints of a newly set-up pipe
+ * (sequence number back to DATA0). Linux keeps the host toggles across
+ * rmmod/modprobe, so the two sides stay in sync there. A mismatch makes the
+ * host silently drop READY. Same sequence as ugen's clear-stall:
+ * CLEAR_FEATURE(ENDPOINT_HALT) (device side), then usbd_clear_data_toggle().
+ */
+static void
+athn_usb_clear_toggles(struct athn_usb_softc *usc)
+{
+	static const int pipes[] = { ATHN_TX_DATA, ATHN_RX_DATA,
+	    ATHN_RX_INTR, ATHN_TX_INTR };
+	struct usb_device_request req;
+	struct usb_endpoint *ep;
+	usb_error_t err;
+	int i;
+
+	for (i = 0; i < nitems(pipes); i++) {
+		if (usc->usc_xfer[pipes[i]] == NULL)
+			continue;
+		ep = usc->usc_xfer[pipes[i]]->endpoint;
+		req.bmRequestType = UT_WRITE_ENDPOINT;
+		req.bRequest = UR_CLEAR_FEATURE;
+		USETW(req.wValue, UF_ENDPOINT_HALT);
+		req.wIndex[0] = ep->edesc->bEndpointAddress;
+		req.wIndex[1] = 0;
+		USETW(req.wLength, 0);
+		err = usbd_do_request(usc->sc_udev, NULL, &req, NULL);
+		if (err == 0)
+			usbd_clear_data_toggle(usc->sc_udev, ep);
+		device_printf(usc->sc_sc.sc_dev, "clear halt/toggle ep 0x%02x: %s\n",
+		    ep->edesc->bEndpointAddress, usbd_errstr(err));
 	}
-	for(ntries=0 ; ntries < 1000 ; ntries++) {
-		val = AR_READ(sc, AR_RTC_STATUS);
-		printf("Val %d 0x%x\n", ntries, val);
-		if (val & AR_RTC_STATUS_ON)
-			break;
-	}
-
-	if (ntries == 1000) {
-		printf("Unable to power on device during shutdown, exiting.\n");
-		goto error;
-	}
-
-	// Write the original back address back to the device
-	printf("Writing the Mac address + friends\n");
-	printf("MAC address: %02x:%02x:%02x:%02x:%02x:%02x\n",
-	   ic->ic_macaddr[0], ic->ic_macaddr[1], ic->ic_macaddr[2],
-	   ic->ic_macaddr[3], ic->ic_macaddr[4], ic->ic_macaddr[5]);
-
-	printf("Writing STA0 0x%08x\n", *(uint32_t *)ic->ic_macaddr);
-	AR_WRITE(sc, AR_STA_ID0, LE_READ_4(&ic->ic_macaddr[0]));
-	printf("Reading STA1\n");
-	id1 = AR_READ(sc, AR_STA_ID1);
-	printf("Read STA1 0x%08x\n", id1);
-	printf("Writing STA1 0x%08x\n", *(uint32_t *)(ic->ic_macaddr+4) |
-	   id1 | AR_STA_ID1_RTS_USE_DEF | AR_STA_ID1_CRPT_MIC_ENABLE);
-	AR_WRITE(sc, AR_STA_ID1, LE_READ_2(&ic->ic_macaddr[4]) |
-	   id1 | AR_STA_ID1_RTS_USE_DEF | AR_STA_ID1_CRPT_MIC_ENABLE);
-
-	// Set BSSID mask.
-	AR_WRITE(sc, AR_BSSMSKL, 0xffffffff);
-	AR_WRITE(sc, AR_BSSMSKU, 0xffff);
-
-	val = AR_READ(sc, AR_OBS_BUS_1);
-	printf("Value: 0x%08x\n", val);
-
-	// Disable debug, from ath9k_hw_stopdmarecv
-	AR_WRITE(sc, AR_MACMISC, ((AR_MACMISC_DMA_OBS_LINE_8 << AR_MACMISC_DMA_OBS_S) |
-	   (AR_MACMISC_MISC_OBS_BUS_1 <<
-	   AR_MACMISC_MISC_OBS_BUS_MSB_S)));
-
-	AR_WRITE(sc, AR_CR, AR_CR_RXD);
-	val = AR_READ(sc, AR_CR);
-	printf("AR_CR 0x%08x = 0x%08x\n", AR_CR, val);
-
-
-	printf("Writing AR_RC: 0x%08x\n", AR_RC_AHB | AR_RC_HOSTIF);
-	AR_WRITE(sc, AR_RC, AR_RC_AHB | AR_RC_HOSTIF);
-
-	// Setting AR_RTC_STATUS to Sleep
-	for(ntries = 0; ntries < 1000; ntries++) {
-		if (AR_READ(sc, AR_RTC_STATUS) == AR_RTC_STATUS_ON)
-			break;
-	}
-	if (ntries == 1000) {
-		printf("Unable to Set ar_rtc_status to on, exiting.\n");
-		goto error;
-	}
-
-	// Force Wake
-	AR_WRITE(sc, AR_RTC_FORCE_WAKE, AR_RTC_FORCE_WAKE_EN | AR_RTC_FORCE_WAKE_ON_INT);
-	AR_WRITE(sc, AR_RTC_FORCE_WAKE, AR_RTC_FORCE_WAKE_EN | AR_RTC_FORCE_WAKE_ON_INT);
-	AR_WRITE_BARRIER(sc);
-
-//	// From ath9k_hw_set_reset
-	val = AR_READ(sc, AR_INTR_SYNC_CAUSE);
-	printf("Read AR_INTR_SYNC_CAUSE (0x%04x) = 0x%04x\n", AR_INTR_SYNC_CAUSE, val);
-	val &= AR_INTR_SYNC_LOCAL_TIMEOUT | AR_INTR_SYNC_RADM_CPL_TIMEOUT;
-	printf("Adjusted AR_INTR_SYNC_CAUSE (0x%04x) = 0x%04x\n", AR_INTR_SYNC_CAUSE, val);
-
-	AR_WRITE(sc, AR_RC, AR_RC_AHB);
-	AR_WRITE(sc, AR_RTC_RC, AR_RTC_RC_MAC_WARM);
-	AR_WRITE(sc, AR_RTC_RC, 0x0);
-	val = AR_READ(sc, AR_RTC_RC);
-	printf("AR_RTC_RC: 0x%04x\n", val);
-	AR_WRITE_BARRIER(sc);
-
-	athn_init_pll(sc, NULL);
-	printf("Exiting correctly!\n");
-
-error:
-	ATHN_UNLOCK(sc);
-	if (usc->usc_firmware != NULL) {
-		firmware_put(usc->usc_firmware, FIRMWARE_UNLOAD);
-		usc->usc_firmware = NULL;
-	}
-	return;
-*/
 }
 
 int
@@ -885,19 +748,64 @@ athn_usb_detach(device_t self)
 	struct athn_usb_softc *usc = device_get_softc(self);
 	struct athn_softc *sc = &usc->sc_sc;
 	struct ieee80211com *ic = &sc->sc_ic;
+	int unplugged;
 
+	/*
+	 * Linux: unplugged = (udev->state == USB_STATE_NOTATTACHED).
+	 * FreeBSD marks the udev DETACHED before calling driver detach on
+	 * a physical unplug, but not on kldunload/devctl detach.
+	 *
+	 * If the device is gone, every WMI command would sit out its full
+	 * timeout (athn_reset() alone polls AR_RTC_RC up to 1000 times), so
+	 * clear sc_attached up front: athn_usb_wmi_xcmd() and athn_usb_stop()
+	 * both bail on it. Same idea as AH_UNPLUGGED in ath9k_wmi_cmd().
+	 */
+	unplugged = (usc->sc_udev == NULL || !usbd_device_attached(usc->sc_udev));
+	if (unplugged) {
+		ATHN_LOCK(sc);
+		sc->sc_attached = 0;
+		ATHN_UNLOCK(sc);
+	}
 
-	athn_usb_shutdown(usc);
+	/*
+	 * Quiesce the target like ath9k_htc_stop(): WMI DISABLE_INTR /
+	 * DRAIN_TXQ_ALL / STOP_RECV, then phy_disable + hw_disable + full
+	 * sleep. Only needed if the interface was brought up.
+	 */
+	if (!unplugged && sc->sc_running)
+		athn_usb_stop(sc);
+	else if (!unplugged && (usc->flags & ATHN_USB_FLAG_FW_RUNNING))
+		athn_usb_powerdown(sc);
+
+	/*
+	 * Drop the firmware and send the target back to its ROM bootloader,
+	 * like ath9k_hif_usb_disconnect():
+	 *
+	 *	if (!unplugged && (hif_dev->flags & HIF_USB_READY))
+	 *		ath9k_hif_usb_reboot(udev);
+	 *
+	 * Without this the next attach finds our firmware still running,
+	 * AR_FW_DOWNLOAD goes nowhere and AR_HTC_MSG_READY never arrives.
+	 *
+	 * Linux kills every URB (ath9k_hif_usb_dev_deinit) before the
+	 * reboot; do the same for everything but the TX interrupt pipe we
+	 * send the reboot word on, so RX_DATA's error path does not spin
+	 * resubmitting against a target that is going away.
+	 * usbd_transfer_drain() takes the xfer mutex itself: call unlocked.
+	 */
+	if (!unplugged && (usc->flags & ATHN_USB_FLAG_FW_RUNNING)) {
+		usbd_transfer_drain(usc->usc_xfer[ATHN_TX_DATA]);
+		usbd_transfer_drain(usc->usc_xfer[ATHN_RX_DATA]);
+		usbd_transfer_drain(usc->usc_xfer[ATHN_RX_INTR]);
+		ATHN_LOCK(sc);
+		athn_usb_reboot(usc);
+		ATHN_UNLOCK(sc);
+	}
 
 	ATHN_LOCK(sc);
 	cv_broadcast(&usc->cv_cmd);
 	cv_broadcast(&usc->cv_msg);
 	ATHN_UNLOCK(sc);
-
-//	if (sc->sc_running == 1)
-//		athn_usb_stop(sc);
-//	else
-//		printf("Unnecessary to run athn_usb_stop when its already stopped..\n");
 
 //	usbd_transfer_unsetup(usc->usc_xfer, ATHN_N_TRANSFERS);
 
@@ -921,6 +829,11 @@ athn_usb_detach(device_t self)
 	ATHN_LOCK(sc);
 	sc->sc_attached = 0;
 	ATHN_UNLOCK(sc);
+
+	/* athn_usb_stop() normally does this; it was skipped on unplug. */
+	m_freem(usc->rx_stream.m);
+	usc->rx_stream.m = NULL;
+	usc->rx_stream.left = 0;
 
 	/* Free Tx/Rx buffers. */
 	printf("Freeing buffers 1\n");
@@ -1050,6 +963,8 @@ athn_usb_attachhook(device_t self)
 	int error;
 
 	ic->ic_softc = sc;
+
+	athn_usb_clear_toggles(usc);
 
 	/* Load firmware. */
 	error = athn_usb_load_firmware(usc);
@@ -1513,6 +1428,11 @@ athn_usb_load_firmware(struct athn_usb_softc *usc)
 		size -= mlen;
 	}
 	ATHN_UNLOCK(sc);
+	/* Do not let the FW_DOWNLOAD_COMP result below mask a failed download. */
+	if (error != 0) {
+		device_printf(sc->sc_dev, "firmware download failed\n");
+		goto error;
+	}
 
 	addr = AR9271_FIRMWARE_TEXT >> 8;
 
@@ -1524,7 +1444,22 @@ athn_usb_load_firmware(struct athn_usb_softc *usc)
 	usc->wait_msg_id = AR_HTC_MSG_READY;
 	ATHN_LOCK(sc);
 	error = usbd_do_request(usc->sc_udev, &sc->sc_mtx, &req, NULL);
+	device_printf(sc->sc_dev, "FW_DOWNLOAD_COMP: %s\n",
+	    usbd_errstr(error));
+	/*
+	 * From here on our firmware is (probably) executing, even if
+	 * AR_HTC_MSG_READY gets lost, so make sure detach reboots it.
+	 */
+	if (error == 0)
+		usc->flags |= ATHN_USB_FLAG_FW_RUNNING;
 	usbd_transfer_start(usc->usc_xfer[ATHN_RX_INTR]);
+	/*
+	 * Linux (ath9k_hif_usb_dev_init) submits the bulk RX URBs right after
+	 * the download, so EP2 is always polled, even if the interface never
+	 * comes up. Without it, the warm reboot from a never-started target
+	 * wedges the chip's USB on the next attach.
+	 */
+	usbd_transfer_start(usc->usc_xfer[ATHN_RX_DATA]);
 	retries = 10;
 	while (usbd_transfer_pending(usc->usc_xfer[ATHN_RX_INTR]) && retries--) {
 		ATHN_UNLOCK(sc);
@@ -1533,6 +1468,20 @@ athn_usb_load_firmware(struct athn_usb_softc *usc)
 	}
 	if (error == 0 && usc->wait_msg_id != 0) {
 		error = cv_timedwait(&usc->cv_msg, &sc->sc_mtx, 2 * hz);
+		/*
+		 * After a warm reboot (driver reload) the target keeps its
+		 * USB data toggles, while FreeBSD's xHCI driver resets ours to
+		 * DATA0 whenever a pipe is (re)configured. On a mismatch the
+		 * host ACKs and silently drops one IN packet, which here is
+		 * AR_HTC_MSG_READY; the toggles are back in sync after that.
+		 * So do not fail on a lost READY: htc_setup's connect-service
+		 * exchange (with retry) tells us whether the target is alive.
+		 */
+		if (error == EWOULDBLOCK) {
+			device_printf(sc->sc_dev, "no READY from target "
+			    "(lost to a data toggle mismatch?), continuing\n");
+			error = 0;
+		}
 		if (error) {
 			ATHN_UNLOCK(sc);
 			goto error;
@@ -1589,6 +1538,47 @@ athn_usb_htc_msg(struct athn_usb_softc *usc, uint16_t msg_id, void *buf,
 	}
 
 	return 0;
+}
+
+/*
+ * Equivalent of Linux ath9k_hif_usb_reboot(): write the raw 32-bit word
+ * 0xffffffff to the register-out interrupt pipe (EP 0x04, Linux
+ * USB_REG_OUT_PIPE == AR_PIPE_TX_INTR). No HTC/WMI header: the firmware
+ * matches the bare word and jumps back to the ROM bootloader, so the next
+ * attach can download firmware again.
+ *
+ * Mutex entry state: Locked. USB transfers must still be set up.
+ */
+static void
+athn_usb_reboot(struct athn_usb_softc *usc)
+{
+	struct athn_softc *sc = &usc->sc_sc;
+	struct athn_usb_tx_data *data = &usc->tx_cmd;
+	uint32_t cmd = ATHN_USB_REBOOT_CMD;
+	int ntries;
+
+	ATHN_LOCK_ASSERT(sc);
+
+	/* Do not clobber tx_cmd while a WMI command is still in flight. */
+	for (ntries = 0; usc->wait_cmd_id != 0 && ntries < 10; ntries++)
+		cv_timedwait(&usc->cv_cmd, &sc->sc_mtx, hz / 10);
+
+	memcpy(data->buf, &cmd, sizeof(cmd));
+	data->buflen = sizeof(cmd);
+
+	usbd_transfer_start(usc->usc_xfer[ATHN_TX_INTR]);
+	for (ntries = 0; ntries < 20 &&
+	    usbd_transfer_pending(usc->usc_xfer[ATHN_TX_INTR]); ntries++) {
+		ATHN_UNLOCK(sc);
+		pause("athnrb", hz / 20);
+		ATHN_LOCK(sc);
+	}
+	if (usbd_transfer_pending(usc->usc_xfer[ATHN_TX_INTR]))
+		device_printf(sc->sc_dev, "firmware reboot command timed out\n");
+	else
+		device_printf(sc->sc_dev, "firmware reboot command sent\n");
+
+	usc->flags &= ~ATHN_USB_FLAG_FW_RUNNING;
 }
 
 int
@@ -1679,15 +1669,24 @@ athn_usb_htc_connect_svc(struct athn_usb_softc *usc, uint16_t svc_id,
 	msg.dl_pipeid = UE_GET_ADDR(dl_pipe);
 	msg.ul_pipeid = UE_GET_ADDR(ul_pipe);
 	usc->msg_conn_svc_rsp = &rsp;
-	usc->wait_msg_id = AR_HTC_MSG_CONN_SVC_RSP;
 
+	/*
+	 * Diagnostic retry: after a warm reboot the target's EP4 data toggle
+	 * may not match ours; the device then ACKs and silently drops the
+	 * first OUT packet (which also re-syncs the toggle). If the first
+	 * request gets no response, send it once more.
+	 */
 	ATHN_LOCK(sc);
-	error = athn_usb_htc_msg(usc, AR_HTC_MSG_CONN_SVC, &msg, sizeof(msg));
-
-	/* Wait at most 1 second for response. */
-	if (error == 0 && usc->wait_msg_id != 0) {
-		/* Wait 1 second at most */
-		error = cv_timedwait(&usc->cv_msg, &sc->sc_mtx, 10 * hz);
+	for (int try = 0; try < 2; try++) {
+		usc->wait_msg_id = AR_HTC_MSG_CONN_SVC_RSP;
+		error = athn_usb_htc_msg(usc, AR_HTC_MSG_CONN_SVC, &msg,
+		    sizeof(msg));
+		if (error == 0 && usc->wait_msg_id != 0)
+			error = cv_timedwait(&usc->cv_msg, &sc->sc_mtx, 2 * hz);
+		if (error != EWOULDBLOCK)
+			break;
+		device_printf(sc->sc_dev,
+		    "no response to connect svc 0x%04x (try %d)\n", svc_id, try);
 	}
 	ATHN_UNLOCK(sc);
 	usc->wait_msg_id = 0;
@@ -1938,8 +1937,12 @@ athn_usb_read(struct athn_softc *sc, uint32_t addr)
 	error = athn_usb_wmi_xcmd(usc, AR_WMI_CMD_REG_READ,
 	    &addr, sizeof(addr), &val);
 	if (error != 0) {
+		/*
+		 * No print_kernel_stack() here: stack_print() resolves symbols
+		 * under kld_sx (shared), which panics ("excl->share") when this
+		 * runs from detach during kldunload, which holds kld_sx exclusively.
+		 */
 		printf("Returning 0xdeadbeef\n");
-		print_kernel_stack();
 		return (0xdeadbeef);
 	}
 
@@ -2926,7 +2929,12 @@ athn_usb_rx_wmi_ctrl(struct athn_usb_softc *usc, uint8_t *buf, int len)
 
 	if (!(cmd_id & AR_WMI_EVT_FLAG)) {
 		if (usc->wait_cmd_id != cmd_id) {
-			printf("error, fix me\n");
+			device_printf(usc->sc_sc.sc_dev,
+			    "unexpected WMI reply: cmd 0x%04x (%s) seq %u len %d, "
+			    "waiting for cmd 0x%04x, our last seq %u\n",
+			    cmd_id, athn_usb_wmi_cmd_str(cmd_id),
+			    be16toh(wmi->seq_no), len,
+			    usc->wait_cmd_id, usc->wmi_seq_no);
 			return;	/* Unexpected reply. */
 		}
 		if (usc->obuf != NULL) {
@@ -3010,6 +3018,13 @@ athn_usb_intr_rx_callback(struct usb_xfer *xfer, usb_error_t usb_error)
 		usbd_copy_out(pc, 0, usc->ibuf, actlen);
 		len = actlen;
 
+		/* DEBUG: dump everything EP3 delivers while firmware boots. */
+		if (usc->wait_msg_id == AR_HTC_MSG_READY) {
+			device_printf(usc->sc_sc.sc_dev,
+			    "intr rx during fw boot, %d bytes:\n", actlen);
+			print_hex(usc->ibuf, MIN(actlen, 64));
+		}
+
 		/* Skip watchdog pattern if present. */
 		if (len >= 4 && *(uint32_t *)buf == htobe32(0x00c60000)) {
 			buf += 4;
@@ -3085,11 +3100,17 @@ athn_usb_intr_rx_callback(struct usb_xfer *xfer, usb_error_t usb_error)
 		break;
 	case USB_ST_ERROR:
 	default:
-		printf("Rx Interrupt Error... %s 0x%x\n",
-		    athn_usb_wmi_cmd_str(usc->wait_msg_id), usc->wait_msg_id);
-		wakeup(&usc->wait_msg_id);
-		break;
-	// XXX Based on other drivers, there should be a verification for USB_ERR_CANCELLED
+		if (usb_error == USB_ERR_CANCELLED)
+			break;		/* normal on drain/detach */
+		device_printf(usc->sc_sc.sc_dev,
+		    "intr rx error: %s (waiting for msg 0x%x)\n",
+		    usbd_errstr(usb_error), usc->wait_msg_id);
+		/*
+		 * Clear the halt (this also resets the data toggle on both
+		 * ends) and keep listening, instead of silently dying.
+		 */
+		usbd_xfer_set_stall(xfer);
+		goto TR_SETUP;
 	}
 
 	return;
@@ -3828,6 +3849,7 @@ athn_usb_init(struct athn_softc *sc)
 	int error;
 
 	sc->sc_running = 1;
+	usc->flags &= ~ATHN_USB_FLAG_HW_ASLEEP;
 
 	/* Init host async commands ring. */
 	ATHN_LOCK(sc);
@@ -3841,6 +3863,8 @@ athn_usb_init(struct athn_softc *sc)
 	    STAILQ_INSERT_HEAD(&usc->usc_rx_inactive, &usc->rx_data[i], next);
 	}
 */
+	/* RX_DATA may already be running (started at firmware load). */
+	usbd_transfer_stop(usc->usc_xfer[ATHN_RX_DATA]);
 	STAILQ_CONCAT(&usc->usc_rx_inactive, &usc->usc_rx_active);
 	STAILQ_CONCAT(&usc->usc_tx_inactive, &usc->usc_tx_active);
 	STAILQ_CONCAT(&usc->usc_tx_inactive, &usc->usc_tx_pending);
@@ -4000,6 +4024,9 @@ athn_usb_init(struct athn_softc *sc)
 #endif
 //	athn_usb_wait_async(usc);
  fail:
+	/* sc_running was set at the top; do not leave it set on failure,
+	 * or detach/athn_usb_start() treat a half-initialized target as up. */
+	sc->sc_running = 0;
 	ATHN_UNLOCK(sc);
 	printf("Device failed to load, athn_usb_init\n");
 //	athn_usb_stop(ifp);
@@ -4076,12 +4103,21 @@ athn_usb_stop(struct athn_softc *sc)
 
 	usc->free_node_slots = 0xff;
 
-	/* Put the chip to sleep.  A single reset + PLL init + sleep is
-	 * sufficient; the previous code did a wake-in-the-middle double
-	 * reset dance that has no analog in Linux and is suspect. */
+	/*
+	 * Power down exactly like ath9k_htc_stop() (and OpenBSD's
+	 * athn_usb_stop()); this is not a redundant "double reset":
+	 *
+	 * ath9k_hw_phy_disable(): reset_reg(WARM) + init_pll
+	 * ath9k_hw_disable(): setpower(AWAKE) + reset_reg(COLD) + init_pll
+	 * ath9k_htc_setpower(FULL_SLEEP)
+	 */
 	athn_reset(sc, 0);
 	athn_init_pll(sc, NULL);
+	(void)athn_set_power_awake(sc);
+	athn_reset(sc, 1);
+	athn_init_pll(sc, NULL);
 	athn_set_power_sleep(sc);
+	usc->flags |= ATHN_USB_FLAG_HW_ASLEEP;
 
 	ATHN_UNLOCK(sc);
 
