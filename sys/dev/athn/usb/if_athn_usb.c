@@ -169,6 +169,7 @@ int		athn_set_chan(struct athn_softc *, struct ieee80211_channel *,
 		    struct ieee80211_channel *);
 int		athn_usb_switch_chan(struct athn_softc *,
 		    struct ieee80211_channel *, struct ieee80211_channel *);
+void		athn_usb_set_channel(struct ieee80211com *);
 void		athn_usb_updateedca(struct ieee80211com *);
 void		athn_usb_updateedca_cb(struct athn_usb_softc *, void *);
 void		athn_usb_updateslot(struct ieee80211com *);
@@ -997,6 +998,7 @@ athn_usb_attachhook(device_t self)
 
 
 	ic->ic_raw_xmit = athn_usb_raw_xmit;
+	ic->ic_set_channel = athn_usb_set_channel;
 	// Attach VAP-specific "stuff"
 	ic->ic_vap_create = athn_usb_vap_create;
 	ic->ic_vap_delete = athn_usb_vap_delete; // Not finished
@@ -2460,7 +2462,7 @@ athn_usb_remove_node(struct athn_usb_softc *usc, struct ieee80211_node *ni)
 
 	ATHN_LOCK_ASSERT(sc);
 
-	/* Index 0 is our own default node; it is never removed here. */
+	/* Index 0 is our own default node, which is never removed here. */
 	if (an->sta_index == 0)
 		return (0);
 
@@ -2487,16 +2489,49 @@ athn_usb_rx_enable(struct athn_softc *sc)
 	AR_WRITE_BARRIER(sc);
 }
 
+/*
+ * ic_set_channel handler. net80211 has already set ic_curchan.
+ */
+void
+athn_usb_set_channel(struct ieee80211com *ic)
+{
+	struct athn_softc *sc = ic->ic_softc;
+	int error;
+
+	ATHN_LOCK(sc);
+	/* athn_usb_init() tunes the radio when the device comes up. */
+	if (sc->sc_running == 0) {
+		ATHN_UNLOCK(sc);
+		return;
+	}
+	error = athn_usb_switch_chan(sc, ic->ic_curchan, NULL);
+	ATHN_UNLOCK(sc);
+	if (error != 0)
+		device_printf(sc->sc_dev, "could not switch to channel %d, "
+		    "error %d\n", ieee80211_chan2ieee(ic, ic->ic_curchan), error);
+}
+
+/*
+ * The firmware must stop Tx and Rx first, otherwise the RF bus grant
+ * fails while frames are queued. If retuning fails, fall back
+ * to a full reset. An error is returned only if the reset fails too.
+ */
 int
 athn_usb_switch_chan(struct athn_softc *sc, struct ieee80211_channel *c,
     struct ieee80211_channel *extc)
 {
-	printf("%s unimplemented.\n", __func__);
-	return 0;
-#if 0
 	struct athn_usb_softc *usc = (struct athn_usb_softc *)sc;
 	uint16_t mode;
 	int error;
+
+	ATHN_LOCK_ASSERT(sc);
+
+	/* Nothing to do if the radio is already on this channel. */
+	if (c == usc->sc_curchan && extc == sc->curchanext)
+		return (0);
+
+	/* The radio state is unknown until this function succeeds. */
+	usc->sc_curchan = NULL;
 
 	/* Disable interrupts. */
 	error = athn_usb_wmi_cmd(usc, AR_WMI_CMD_DISABLE_INTR);
@@ -2512,31 +2547,33 @@ athn_usb_switch_chan(struct athn_softc *sc, struct ieee80211_channel *c,
 		goto reset;
 
 	/* If band or bandwidth changes, we need to do a full reset. */
-	if (c->ic_flags != sc->curchan->ic_flags ||
-	    ((extc != NULL) ^ (sc->curchanext != NULL))) {
-		DPRINTFN(2, ("channel band switch\n"));
+	if (usc->sc_lastchanflags == 0 ||
+	    c->ic_flags != usc->sc_lastchanflags ||
+	    ((extc != NULL) ^ (sc->curchanext != NULL)))
 		goto reset;
-	}
 
 	error = athn_set_chan(sc, c, extc);
-	if (AR_SREV_9271(sc) && error == 0)
+	if (error != 0)
+		goto reset;
+	if (AR_SREV_9271(sc))
 		ar9271_load_ani(sc);
-	if (error != 0) {
- reset:		/* Error found, try a full reset. */
-		DPRINTFN(3, ("needs a full reset\n"));
-		error = athn_hw_reset(sc, c, extc, 0);
-		if (error != 0)	/* Hopeless case. */
-			return (error);
+	goto tuned;
 
-		error = athn_set_chan(sc, c, extc);
-		if (AR_SREV_9271(sc) && error == 0)
-			ar9271_load_ani(sc);
-		if (error != 0)
-			return (error);
-	}
+ reset:
+	/* Retuning failed or is not possible, do a full reset. */
+	device_printf(sc->sc_dev, "channel %d: full reset (error %d)\n",
+	    ieee80211_chan2ieee(&sc->sc_ic, c), error);
+	error = athn_hw_reset(sc, c, extc, 0);
+	if (error != 0)
+		return (error);
+	error = athn_set_chan(sc, c, extc);
+	if (error != 0)
+		return (error);
+	if (AR_SREV_9271(sc))
+		ar9271_load_ani(sc);
 
-	sc->ops.set_txpower(sc, c, extc);
-
+ tuned:
+	/* athn_set_chan() has already set the Tx power for this channel. */
 	error = athn_usb_wmi_cmd(usc, AR_WMI_CMD_START_RECV);
 	if (error != 0)
 		return (error);
@@ -2551,8 +2588,12 @@ athn_usb_switch_chan(struct athn_softc *sc, struct ieee80211_channel *c,
 
 	/* Re-enable interrupts. */
 	error = athn_usb_wmi_cmd(usc, AR_WMI_CMD_ENABLE_INTR);
-	return (error);
-#endif
+	if (error != 0)
+		return (error);
+
+	usc->sc_curchan = c;
+	usc->sc_lastchanflags = c->ic_flags;
+	return (0);
 }
 
 void
@@ -3441,7 +3482,7 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 			return (ENOBUFS);
 		if (k->wk_flags & IEEE80211_KEY_SWCRYPT) {
 			printf("DEBUG: We are doing software encryption\n");
-			k = NULL;	/* encrypted in software; no hardware key */
+			k = NULL;	/* encrypted in software, no hardware key */
 		}
 		/* in case packet header moved, reset pointer */
 		wh = mtod(m, struct ieee80211_frame *);
@@ -3812,6 +3853,8 @@ athn_usb_init(struct athn_softc *sc)
 	error = athn_hw_reset(sc, c, extc, 1);
 	if (error != 0)
 		goto fail;
+	usc->sc_curchan = c;
+	usc->sc_lastchanflags = c->ic_flags;
 
 	printf("life \n");
 	ops->set_txpower(sc, c, extc);
@@ -4050,6 +4093,7 @@ athn_usb_stop(struct athn_softc *sc)
 		usc->tx_bcn = NULL;
 	}
 
+	usc->sc_curchan = NULL;
 	sc->sc_running = 0;
 	printf("Setting sc->sc_running = 0\n");
 }

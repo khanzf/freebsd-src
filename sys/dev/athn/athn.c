@@ -92,7 +92,8 @@ void		athn_write_serdes(struct athn_softc *,
 void		athn_config_pcie(struct athn_softc *);
 void		athn_config_nonpcie(struct athn_softc *);
 void		athn_set_channel(struct ieee80211com *ic);
-void		athn_set_chan(struct ieee80211com *ic);
+int		athn_set_chan(struct athn_softc *, struct ieee80211_channel *,
+		    struct ieee80211_channel *);
 int		athn_switch_chan(struct athn_softc *,
 		    struct ieee80211_channel *, struct ieee80211_channel *);
 void		athn_get_delta_slope(uint32_t, uint32_t *, uint32_t *);
@@ -687,7 +688,6 @@ athn_get_mac_name(struct athn_softc *sc)
 }
 
 /*
- * Return RF chip name (not for single-chip solutions).
  */
 const char *
 athn_get_rf_name(struct athn_softc *sc)
@@ -1003,54 +1003,60 @@ athn_set_channel(struct ieee80211com *ic)
 {
 	struct athn_softc *sc = ic->ic_softc;
 
+	int error;
+
 	ATHN_LOCK(sc);
-	athn_set_chan(ic);
+	error = athn_set_chan(sc, ic->ic_curchan, NULL);
 	ATHN_UNLOCK(sc);
+	if (error != 0)
+		device_printf(sc->sc_dev, "could not switch to channel %d, "
+		    "error %d\n", ieee80211_chan2ieee(ic, ic->ic_curchan), error);
 }
 
-void
-athn_set_chan(struct ieee80211com *ic)
+/*
+ * Set channel to a channel. Returns 0 on success, or an error if the
+ * radio could not change the channel and is still on its previous. The
+ * caller must stop Tx first, and should do a full reset on failure.
+ */
+int
+athn_set_chan(struct athn_softc *sc, struct ieee80211_channel *c,
+    struct ieee80211_channel *extc)
 {
-	struct athn_softc *sc = ic->ic_softc;
 	struct athn_ops *ops = &sc->ops;
 	int error, qid;
-	struct ieee80211_channel *extc = NULL;
 
 	/* Check that Tx is stopped, otherwise RF Bus grant will not work. */
 	for (qid = 0; qid < ATHN_QID_COUNT; qid++)
-		if (athn_tx_pending(sc, qid)) {
-			return;
-			//return (EBUSY);
-		}
+		if (athn_tx_pending(sc, qid))
+			return (EBUSY);
 
 	/* Request RF Bus grant. */
-	if ((error = ops->rf_bus_request(sc)) != 0) {
-		return;
-//		return (error);
-	}
+	if ((error = ops->rf_bus_request(sc)) != 0)
+		return (error);
 
-	ops->set_phy(sc, ic->ic_curchan, extc);
+	ops->set_phy(sc, c, extc);
 
 	/* Change the synthesizer. */
-	if ((error = ops->set_synth(sc, ic->ic_curchan, extc)) != 0) {
-		return;
-//		return (error);
+	if ((error = ops->set_synth(sc, c, extc)) != 0) {
+		ops->rf_bus_release(sc);
+		return (error);
 	}
 
-//	sc->curchan = ic->ic_curchan;
 	sc->curchanext = extc;
 
 	/* Set transmit power values for new channel. */
-	ops->set_txpower(sc, ic->ic_curchan, extc);
+	ops->set_txpower(sc, c, extc);
 
 	/* Release the RF Bus grant. */
 	ops->rf_bus_release(sc);
 
 	/* Write delta slope coeffs for modes where OFDM may be used. */
 	if (sc->sc_ic.ic_curmode != IEEE80211_MODE_11B)
-		ops->set_delta_slope(sc, ic->ic_curchan, extc);
+		ops->set_delta_slope(sc, c, extc);
 
-	ops->spur_mitigate(sc, ic->ic_curchan, extc);
+	ops->spur_mitigate(sc, c, extc);
+
+	return (0);
 }
 
 int
@@ -1099,7 +1105,9 @@ athn_switch_chan(struct athn_softc *sc, struct ieee80211_channel *c,
 	if (error != 0)
 		goto reset;
 
-	athn_set_chan(ic);
+	error = athn_set_chan(sc, c, extc);
+	if (error != 0)
+		goto reset;
 	athn_rx_start(sc);
 
 	/* Re-enable interrupts. */
