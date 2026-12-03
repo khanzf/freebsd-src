@@ -2388,15 +2388,12 @@ athn_set_opmode(struct athn_softc *sc)
 void
 athn_set_bss(struct athn_softc *sc, struct ieee80211_node *ni)
 {
-	printf("%s unimplemented...\n", __func__);
-#if 0
 	const uint8_t *bssid = ni->ni_bssid;
 
 	AR_WRITE(sc, AR_BSS_ID0, LE_READ_4(&bssid[0]));
 	AR_WRITE(sc, AR_BSS_ID1, LE_READ_2(&bssid[4]) |
 	    SM(AR_BSS_ID1_AID, IEEE80211_AID(ni->ni_associd)));
 	AR_WRITE_BARRIER(sc);
-#endif
 }
 
 void
