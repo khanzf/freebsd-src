@@ -498,6 +498,11 @@ struct athn_usb_softc {
 	u_int				flags;
 #define ATHN_USB_FLAG_AR7010	0x01
 
+	/* Channel the radio is tuned to, or NULL if unknown. */
+	struct ieee80211_channel	*sc_curchan;
+	/* ic_flags of the last channel tuned, to detect band changes. */
+	uint32_t			sc_lastchanflags;
+
 	struct athn_usb_rx_stream	rx_stream;
 
 	struct usbd_pipe		*tx_data_pipe;
