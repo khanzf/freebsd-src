@@ -161,12 +161,6 @@ struct ar_htc_target_sta {
 	uint16_t	htcap;
 	uint16_t	maxampdu;
 	uint8_t		pad;
-
-	/* Internal state. */
-	uint16_t	txseqmgmt;
-	uint16_t	iv16;
-	uint32_t	iv32;
-	void		*ni_vap;
 } __packed;
 
 /* Structures for command AR_WMI_CMD_RC_RATE_UPDATE. */
@@ -203,7 +197,11 @@ struct ar_htc_target_aggr {
 /* Structure for command AR_WMI_CMD_VAP_CREATE. */
 struct ar_htc_target_vif {
 	uint8_t		index;
-	uint32_t	opmode;
+	/*
+	 * Changed opmode from 32-bit on OpenBSD to 8-bit
+	 * based on Linux's ath9k_htc_target_vif
+	 */
+	uint8_t		opmode;
 #define AR_HTC_M_IBSS		0
 #define AR_HTC_M_STA		1
 #define AR_HTC_M_WDS		2
@@ -214,10 +212,6 @@ struct ar_htc_target_vif {
 	uint8_t		ath_cap;
 	uint16_t	rtsthreshold;
 	uint8_t		pad;
-
-	/* Internal state. */
-	int8_t		nodeindex;
-	void		*iv_bss;
 } __packed;
 
 /* Structure for command AM_WMI_CMD_TARGET_IC_UPDATE. */
