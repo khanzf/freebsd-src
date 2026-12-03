@@ -137,8 +137,6 @@ static 		struct ieee80211_node *athn_node_alloc(struct ieee80211vap *,
 
 void		athn_newassoc(struct ieee80211_node *,
 		    int);
-int		athn_media_change(struct ifnet *);
-void		athn_next_scan(void *);
 void		athn_updateedca(struct ieee80211com *);
 int		athn_clock_rate(struct athn_softc *);
 int		athn_chan_sifs(struct ieee80211_channel *);
@@ -151,9 +149,7 @@ void		athn_setctstimeout(struct athn_softc *,
 void		athn_setclockrate(struct athn_softc *);
 void		athn_updateslot(struct ieee80211com *);
 void		athn_start(struct athn_softc *);
-void		athn_watchdog(struct ifnet *);
 void		athn_set_multi(struct athn_softc *);
-int		athn_ioctl(struct ifnet *, u_long, caddr_t);
 static void athn_parent(struct ieee80211com *);
 int		athn_init(struct athn_softc *);
 void		athn_stop(struct athn_softc *);
@@ -447,7 +443,6 @@ athn_attach(struct athn_softc *sc)
 	/* Override 802.11 state transition machine. */
 	sc->sc_newstate = ic->ic_newstate;
 	ic->ic_newstate = athn_newstate;
-	ieee80211_media_init(ifp, athn_media_change, ieee80211_media_status);
 
 #if NBPFILTER > 0
 	athn_radiotap_attach(sc);
@@ -2795,55 +2790,6 @@ athn_newassoc(struct ieee80211_node *ni, int isnew)
 }
 
 int
-athn_media_change(struct ifnet *ifp)
-{
-	printf("%s unimplemented...\n", __func__);
-	return 0;
-#if 0
-	struct athn_softc *sc = ifp->if_softc;
-	struct ieee80211com *ic = &sc->sc_ic;
-	uint8_t rate, ridx;
-	int error;
-
-	error = ieee80211_media_change(ifp);
-	if (error != ENETRESET)
-		return (error);
-
-	if (ic->ic_fixed_rate != -1) {
-		rate = ic->ic_sup_rates[ic->ic_curmode].
-		    rs_rates[ic->ic_fixed_rate] & IEEE80211_RATE_VAL;
-		/* Map 802.11 rate to HW rate index. */
-		for (ridx = 0; ridx <= ATHN_RIDX_MAX; ridx++)
-			if (athn_rates[ridx].rate == rate)
-				break;
-		sc->fixed_ridx = ridx;
-	}
-	if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
-	    (IFF_UP | IFF_RUNNING)) {
-		athn_stop(ifp, 0);
-		error = athn_init(ifp);
-	}
-	return (error);
-#endif
-}
-
-void
-athn_next_scan(void *arg)
-{
-	printf("%s unimplemented...\n", __func__);
-#if 0
-	struct athn_softc *sc = arg;
-	struct ieee80211com *ic = &sc->sc_ic;
-	int s;
-
-	s = splnet();
-	if (ic->ic_state == IEEE80211_S_SCAN)
-		ieee80211_next_scan(&ic->ic_if);
-	splx(s);
-#endif
-}
-
-int
 athn_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 {
 	printf("------------------------WHY IS THIS BREAKING!!!!\n");
@@ -3166,30 +3112,6 @@ athn_start(struct athn_softc *sc)
 }
 
 void
-athn_watchdog(struct ifnet *ifp)
-{
-	printf("%s unimplemented...\n", __func__);
-#if 0
-	struct athn_softc *sc = ifp->if_softc;
-
-	ifp->if_timer = 0;
-
-	if (sc->sc_tx_timer > 0) {
-		if (--sc->sc_tx_timer == 0) {
-			printf("%s: device timeout\n", sc->sc_dev.dv_xname);
-			athn_stop(ifp, 1);
-			(void)athn_init(ifp);
-			ifp->if_oerrors++;
-			return;
-		}
-		ifp->if_timer = 1;
-	}
-
-	ieee80211_watchdog(ifp);
-#endif
-}
-
-void
 athn_set_multi(struct athn_softc *sc)
 {
 	printf("%s unimplemented...\n", __func__);
@@ -3229,79 +3151,6 @@ athn_set_multi(struct athn_softc *sc)
 	AR_WRITE(sc, AR_MCAST_FIL0, lo);
 	AR_WRITE(sc, AR_MCAST_FIL1, hi);
 	AR_WRITE_BARRIER(sc);
-#endif
-}
-
-int
-athn_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
-{
-	printf("%s unimplemented...\n", __func__);
-	return 0;
-#if 0
-	struct athn_softc *sc = ifp->if_softc;
-	struct ieee80211com *ic = &sc->sc_ic;
-	struct ifreq *ifr;
-	int s, error = 0;
-
-	s = splnet();
-
-	switch (cmd) {
-	case SIOCSIFADDR:
-		ifp->if_flags |= IFF_UP;
-		/* FALLTHROUGH */
-	case SIOCSIFFLAGS:
-		if (ifp->if_flags & IFF_UP) {
-			if ((ifp->if_flags & IFF_RUNNING) &&
-			    ((ifp->if_flags ^ sc->sc_if_flags) &
-			     (IFF_ALLMULTI | IFF_PROMISC)) != 0) {
-				athn_set_multi(sc);
-			} else if (!(ifp->if_flags & IFF_RUNNING))
-				error = athn_init(ifp);
-		} else {
-			if (ifp->if_flags & IFF_RUNNING)
-				athn_stop(ifp, 1);
-		}
-		sc->sc_if_flags = ifp->if_flags;
-		break;
-
-	case SIOCADDMULTI:
-	case SIOCDELMULTI:
-		ifr = (struct ifreq *)data;
-		error = (cmd == SIOCADDMULTI) ?
-		    ether_addmulti(ifr, &ic->ic_ac) :
-		    ether_delmulti(ifr, &ic->ic_ac);
-		if (error == ENETRESET) {
-			athn_set_multi(sc);
-			error = 0;
-		}
-		break;
-
-	case SIOCS80211CHANNEL:
-		error = ieee80211_ioctl(ifp, cmd, data);
-		if (error == ENETRESET &&
-		    ic->ic_opmode == IEEE80211_M_MONITOR) {
-			if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
-			    (IFF_UP | IFF_RUNNING))
-				athn_switch_chan(sc, ic->ic_ibss_chan, NULL);
-			error = 0;
-		}
-		break;
-
-	default:
-		error = ieee80211_ioctl(ifp, cmd, data);
-	}
-
-	if (error == ENETRESET) {
-		error = 0;
-		if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
-		    (IFF_UP | IFF_RUNNING)) {
-			athn_stop(ifp, 0);
-			error = athn_init(ifp);
-		}
-	}
-
-	splx(s);
-	return (error);
 #endif
 }
 

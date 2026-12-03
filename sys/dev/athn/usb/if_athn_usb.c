@@ -141,15 +141,12 @@ int		athn_usb_read_rom(struct athn_softc *);
 uint32_t	athn_usb_read(struct athn_softc *, uint32_t);
 void		athn_usb_write(struct athn_softc *, uint32_t, uint32_t);
 void		athn_usb_write_barrier(struct athn_softc *);
-int		athn_usb_media_change(struct ifnet *);
-void		athn_usb_next_scan(void *);
 int		athn_usb_newstate(struct ieee80211vap *, enum ieee80211_state,
 		    int);
 void		athn_usb_newassoc(struct ieee80211_node *, int);
 void		athn_usb_newassoc_cb(struct athn_usb_softc *, void *);
 struct ieee80211_node *athn_usb_node_alloc(struct ieee80211vap *, const uint8_t mac[IEEE80211_ADDR_LEN]);
 void		athn_usb_count_active_sta(void *, struct ieee80211_node *);
-void		athn_usb_newauth_cb(struct athn_usb_softc *, void *);
 int		athn_usb_newauth(struct ieee80211com *,
 		    struct ieee80211_node *, int, uint16_t);
 void		athn_usb_node_free(struct ieee80211_node *);
@@ -195,7 +192,6 @@ void		athn_usb_txeof(struct usbd_xfer *, void *);
 int		athn_usb_tx(struct athn_usb_softc *, struct ieee80211_node *, struct mbuf *,
 		    struct athn_usb_tx_data *, const struct ieee80211_bpf_params *);
 void		athn_usb_start(struct athn_softc *);
-void		athn_usb_watchdog(struct ifnet *);
 int		athn_usb_ioctl(struct ieee80211com *, u_long, void *);
 int		athn_usb_init(struct athn_softc *);
 void		athn_usb_stop(struct athn_softc *);
@@ -1006,8 +1002,6 @@ athn_usb_attachhook(device_t self)
 	ic->ic_vap_delete = athn_usb_vap_delete; // Not finished
 //	ic->ic_ioctl = athn_usb_ioctl;
 //	ifp->if_start = athn_usb_start;
-//	ifp->if_watchdog = athn_usb_watchdog;
-//	ic->ic_newauth = athn_usb_newauth;
 	ic->ic_newassoc = athn_usb_newassoc;
 //	ic->ic_updateslot = athn_usb_updateslot;	
 //	ic->ic_updateedca = athn_usb_updateedca;
@@ -1028,8 +1022,6 @@ athn_usb_attachhook(device_t self)
 #endif
 //	ic->ic_newstate = athn_usb_newstate;
 #if 0
-	ic->ic_media.ifm_change = athn_usb_media_change;
-	timeout_set(&sc->scan_to, athn_usb_next_scan, usc);
 
 #endif
 	ops->rx_enable = athn_usb_rx_enable;
@@ -1980,55 +1972,6 @@ athn_usb_write_barrier(struct athn_softc *sc)
 	usc->wcount = 0;	/* Always flush buffer. */
 }
 
-int
-athn_usb_media_change(struct ifnet *ifp)
-{
-	printf("%s unimplemented.\n", __func__);
-	return 0;
-#if 0
-	struct athn_usb_softc *usc = (struct athn_usb_softc *)ifp->if_softc;
-	int error;
-
-	if (usbd_is_dying(usc->sc_udev))
-		return ENXIO;
-
-	error = ieee80211_media_change(ifp);
-	if (error != ENETRESET)
-		return (error);
-
-	if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
-	    (IFF_UP | IFF_RUNNING)) {
-		athn_usb_stop(ifp);
-		error = athn_usb_init(ifp);
-	}
-	return (error);
-#endif
-}
-
-void
-athn_usb_next_scan(void *arg)
-{
-	printf("%s unimplemented.\n", __func__);
-#if 0
-	struct athn_usb_softc *usc = arg;
-	struct athn_softc *sc = &usc->sc_sc;
-	struct ieee80211com *ic = &sc->sc_ic;
-	int s;
-
-	if (usbd_is_dying(usc->sc_udev))
-		return;
-
-	usbd_ref_incr(usc->sc_udev);
-
-	s = splnet();
-	if (ic->ic_state == IEEE80211_S_SCAN)
-		ieee80211_next_scan(&ic->ic_if);
-	splx(s);
-
-	usbd_ref_decr(usc->sc_udev);
-#endif
-}
-
 #if 0
 int
 athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
@@ -2234,35 +2177,6 @@ athn_usb_count_active_sta(void *arg, struct ieee80211_node *ni)
 #endif
 }
 
-void
-athn_usb_newauth_cb(struct athn_usb_softc *usc, void *arg)
-{
-	printf("%s unimplemented.\n", __func__);
-#if 0
-	struct ieee80211com *ic = &usc->sc_sc.sc_ic;
-	struct athn_usb_newauth_cb_arg *a = arg;
-	struct ieee80211_node *ni = a->ni;
-	uint16_t seq = a->seq;
-	struct athn_node *an = (struct athn_node *)ni;
-	int s, error = 0;
-
-	if (ic->ic_state != IEEE80211_S_RUN)
-		return;
-
-	s = splnet();
-	if (an->sta_index == 0) {
-		error = athn_usb_create_node(usc, ni);
-		if (error)
-			printf("%s: could not add station %s to firmware "
-			    "table\n", usc->usb_dev.dv_xname,
-			    ether_sprintf(ni->ni_macaddr));
-	}
-	if (error == 0)
-		ieee80211_auth_open_confirm(ic, ni, seq);
-	ieee80211_unref_node(&ni);
-	splx(s);
-#endif
-}
 #endif
 
 int
@@ -3755,28 +3669,6 @@ athn_usb_start(struct athn_softc *sc)
 		sc->sc_tx_timer = 5;
 		ifp->if_timer = 1;
 	}
-#endif
-}
-
-void
-athn_usb_watchdog(struct ifnet *ifp)
-{
-	printf("%s unimplemented.\n", __func__);
-#if 0
-	struct athn_softc *sc = ifp->if_softc;
-
-	ifp->if_timer = 0;
-
-	if (sc->sc_tx_timer > 0) {
-		if (--sc->sc_tx_timer == 0) {
-			printf("%s: device timeout\n", sc->sc_dev.dv_xname);
-			/* athn_usb_init(ifp); XXX needs a process context! */
-			ifp->if_oerrors++;
-			return;
-		}
-		ifp->if_timer = 1;
-	}
-	ieee80211_watchdog(ifp);
 #endif
 }
 
