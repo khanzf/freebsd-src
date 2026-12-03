@@ -46,6 +46,7 @@ __FBSDID("$FreeBSD$");
 
 #include <net/if.h>
 #include <net/if_var.h>
+#include <net/if_private.h>
 #include <net/ethernet.h>
 #include <net/if_media.h>
 #include <net/bpf.h>
@@ -247,6 +248,12 @@ void		athn_usb_tx_freebuf(struct athn_usb_softc *, struct athn_usb_tx_data *);
 struct		athn_usb_tx_data *athn_usb_tx_getbuf(struct athn_usb_softc *);
 
 int wassent = 0;
+
+/*
+ * Because of LOR in run_key_delete(), use atomic instead.
+ * '& RUN_CMDQ_MASQ' is to loop cmdq[].
+ */
+#define ATHN_CMDQ_GET(c) (atomic_fetchadd_32((c), 1) & ATHN_CMD_MASQ)
 
 static void
 print_kernel_stack(void)
@@ -2455,26 +2462,19 @@ athn_usb_clean_nodes(void *arg, struct ieee80211_node *ni)
 int
 athn_usb_create_node(struct athn_usb_softc *usc, struct ieee80211_node *ni)
 {
-	printf("%s unimplemented.\n", __func__);
-	return 0;
-#if 0
+	struct athn_softc *sc = &usc->sc_sc;
 	struct athn_node *an = (struct athn_node *)ni;
 	struct ar_htc_target_sta sta;
 	int error, sta_index;
-#ifndef IEEE80211_STA_ONLY
-	struct ieee80211com *ic = &usc->sc_sc.sc_ic;
-	struct ifnet *ifp = &ic->ic_if;
 
-	/* Firmware cannot handle more than 8 STAs. Try to make room first. */
-	if (ic->ic_opmode == IEEE80211_M_HOSTAP)
-		ieee80211_iterate_nodes(ic, athn_usb_clean_nodes, usc);
-#endif
+	ATHN_LOCK_ASSERT(sc);
+
 	if (usc->free_node_slots == 0x00)
-		return ENOBUFS;
+		return (ENOBUFS);
 
 	sta_index = ffs(usc->free_node_slots) - 1;
 	if (sta_index < 0 || sta_index >= AR_USB_MAX_STA)
-		return ENOSPC;
+		return (ENOSPC);
 
 	/* Create node entry on target. */
 	memset(&sta, 0, sizeof(sta));
@@ -2491,98 +2491,79 @@ athn_usb_create_node(struct athn_usb_softc *usc, struct ieee80211_node *ni)
 	an->sta_index = sta_index;
 	usc->free_node_slots &= ~(1 << an->sta_index);
 
-#ifndef IEEE80211_STA_ONLY
-	if (ifp->if_flags & IFF_DEBUG)
-		printf("%s: station %u (%s) added to firmware table\n",
-		    usc->usb_dev.dv_xname, sta_index,
-		    ether_sprintf(ni->ni_macaddr));
-#endif
-	return athn_usb_node_set_rates(usc, ni);
-#endif
+	device_printf(sc->sc_dev, "station %u (%6D) added to firmware table\n",
+	    sta_index, ni->ni_macaddr, ":");
+
+	return (athn_usb_node_set_rates(usc, ni));
 }
 
 int
 athn_usb_node_set_rates(struct athn_usb_softc *usc, struct ieee80211_node *ni)
 {
-	printf("%s unimplemented.\n", __func__);
-	return 0;
-#if 0
+	struct athn_softc *sc = &usc->sc_sc;
 	struct athn_node *an = (struct athn_node *)ni;
 	struct ar_htc_target_rate rate;
-	int i, j;
+	int i, j, maxmcs;
 
-	/* Setup supported rates. */
+	ATHN_LOCK_ASSERT(sc);
+
+	/* Setup supported rates, without the basic rate bit. */
 	memset(&rate, 0, sizeof(rate));
 	rate.sta_index = an->sta_index;
 	rate.isnew = 1;
-	rate.lg_rates.rs_nrates = ni->ni_rates.rs_nrates;
-	memcpy(rate.lg_rates.rs_rates, ni->ni_rates.rs_rates,
-	    ni->ni_rates.rs_nrates);
+	for (i = 0, j = 0; i < ni->ni_rates.rs_nrates && j < AR_HTC_RATE_MAX;
+	    i++)
+		rate.lg_rates.rs_rates[j++] =
+		    IEEE80211_RV(ni->ni_rates.rs_rates[i]);
+	rate.lg_rates.rs_nrates = j;
+
 	if (ni->ni_flags & IEEE80211_NODE_HT) {
 		rate.capflags |= htobe32(AR_RC_HT_FLAG);
-		/* Setup HT rates. */
-		for (i = 0, j = 0; i < IEEE80211_HT_NUM_MCS; i++) {
-			if (!isset(ni->ni_rxmcs, i))
+		/* Only offer MCS rates we have the Tx chains for. */
+		maxmcs = 8 * sc->ntxchains;
+		for (i = 0, j = 0; i < ni->ni_htrates.rs_nrates &&
+		    j < AR_HTC_RATE_MAX; i++) {
+			if (ni->ni_htrates.rs_rates[i] >= maxmcs)
 				continue;
-			if (j >= AR_HTC_RATE_MAX)
-				break;
-			rate.ht_rates.rs_rates[j++] = i;
+			rate.ht_rates.rs_rates[j++] = ni->ni_htrates.rs_rates[i];
 		}
 		rate.ht_rates.rs_nrates = j;
 
-		if (ni->ni_rxmcs[1]) /* dual-stream MIMO rates */
+		if (maxmcs > 8 && j > 8)	/* dual-stream MIMO rates */
 			rate.capflags |= htobe32(AR_RC_DS_FLAG);
-#ifdef notyet
-		if (ni->ni_htcaps & IEEE80211_HTCAP_CBW20_40)
-			rate.capflags |= htobe32(AR_RC_40_FLAG);
-		if (ni->ni_htcaps & IEEE80211_HTCAP_SGI40)
-			rate.capflags |= htobe32(AR_RC_SGI_FLAG);
-		if (ni->ni_htcaps & IEEE80211_HTCAP_SGI20)
-			rate.capflags |= htobe32(AR_RC_SGI_FLAG);
-#endif
 	}
 
-	return athn_usb_wmi_xcmd(usc, AR_WMI_CMD_RC_RATE_UPDATE,
-	    &rate, sizeof(rate), NULL);
-#endif
+	return (athn_usb_wmi_xcmd(usc, AR_WMI_CMD_RC_RATE_UPDATE,
+	    &rate, sizeof(rate), NULL));
 }
 
 int
 athn_usb_remove_node(struct athn_usb_softc *usc, struct ieee80211_node *ni)
 {
-
-	// I think I need to put a lock here, but check flow graph
-
-	printf("%s unimplemented.\n", __func__);
-	return 0;
-#if 0
+	struct athn_softc *sc = &usc->sc_sc;
 	struct athn_node *an = (struct athn_node *)ni;
 	int error;
-#ifndef IEEE80211_STA_ONLY
-	struct ieee80211com *ic = &usc->sc_sc.sc_ic;
-	struct ifnet *ifp = &ic->ic_if;
-#endif
+
+	ATHN_LOCK_ASSERT(sc);
+
+	/* Index 0 is our own default node; it is never removed here. */
+	if (an->sta_index == 0)
+		return (0);
 
 	error = athn_usb_wmi_xcmd(usc, AR_WMI_CMD_NODE_REMOVE,
 	    &an->sta_index, sizeof(an->sta_index), NULL);
-	if (error) {
-		printf("%s: could not remove station %u (%s) from "
-		    "firmware table\n", usc->usb_dev.dv_xname, an->sta_index,
-		    ether_sprintf(ni->ni_macaddr));
-		return error;
+	if (error != 0) {
+		device_printf(sc->sc_dev, "could not remove station %u (%6D) "
+		    "from firmware table\n", an->sta_index, ni->ni_macaddr, ":");
+		return (error);
 	}
 
-#ifndef IEEE80211_STA_ONLY
-	if (ifp->if_flags & IFF_DEBUG)
-		printf("%s: station %u (%s) removed from firmware table\n",
-		    usc->usb_dev.dv_xname, an->sta_index,
-		    ether_sprintf(ni->ni_macaddr));
-#endif
+	device_printf(sc->sc_dev, "station %u (%6D) removed from firmware table\n",
+	    an->sta_index, ni->ni_macaddr, ":");
 
 	usc->free_node_slots |= (1 << an->sta_index);
 	an->sta_index = 0;
-	return 0;
-#endif
+	return (0);
 }
 
 void
@@ -2728,11 +2709,59 @@ athn_usb_key_alloc(struct ieee80211vap *vap, struct ieee80211_key *k,
 int
 athn_usb_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 {
+#if 0
 	printf("%s unimplemented.\n", __func__);
 	return 0;
-#if 0
+#endif
+#if 1
+	struct ieee80211com *ic = vap->iv_ic;
+	struct ifnet *ifp = vap->iv_ifp;
 	struct athn_usb_softc *usc = ic->ic_softc;
-	struct athn_usb_cmd_key cmd;
+	struct athn_softc *sc = &usc->sc_sc;
+	struct athn_usb_host_cmd_ring *ring = &usc->cmdq;
+	struct athn_usb_host_cmd *cmd;
+
+	printf("FARHAN: LOOK HERE\n");
+
+	if (k->wk_flags & IEEE80211_KEY_SWCRYPT) {
+		printf("DEBUG: key not set\n");
+		/* Not for us. */
+		return (1);
+	}
+
+	/* Defer setting of WEP keys until interface is brought up. */
+	if ((ifp->if_flags & IFF_UP) == 0 ||
+	    (ifp->if_drv_flags & IFF_DRV_RUNNING) == 0) {
+		printf("DEBUG: driver not running\n");
+		return (0);
+	}
+
+	KASSERT(sizeof(*k) <= sizeof(cmd->data), ("buffer overflow"));
+
+	ATHN_CMDQ_LOCK(sc);
+	if (ring->queued == ATHN_USB_HOST_CMD_RING_COUNT) {
+		device_printf(sc->sc_dev, "%s: cmdq overflow\n", __func__);
+		ATHN_CMDQ_UNLOCK(sc);
+		printf("DEBUG: overflow\n");
+		return (0);
+	}
+
+	/* Get the latest cmd from the ring and copy the key into it. */
+	cmd = &ring->cmd[ring->cur];
+	memcpy(cmd->data, k, sizeof(*k));
+	cmd->cb = athn_usb_key_set_cb;
+	ring->cur = (ring->cur + 1) % ATHN_USB_HOST_CMD_RING_COUNT;
+	ring->queued++;
+	usc->sc_key_tasks++;
+	ATHN_CMDQ_UNLOCK(sc);
+
+	athn_usb_key_set_cb(usc, cmd->data);
+
+	printf("DEBUG: Key set I think\n");
+	return (1); // FreeBSD does not have the EBUSY mechanism
+#endif
+
+#if 0
 
 	/* Defer setting of WEP keys until interface is brought up. */
 	if ((ic->ic_if.if_flags & (IFF_UP | IFF_RUNNING)) !=
@@ -3214,16 +3243,11 @@ athn_usb_rx_frame(struct athn_usb_softc *usc, struct mbuf *m, struct mbufq *ml)
 	if (__predict_false(datalen < sizeof(*wh) + IEEE80211_CRC_LEN))
 		goto skip;
 
-#if 0
 	if (rs->rs_status != 0) {
-		if (rs->rs_status & AR_RXS_RXERR_DECRYPT)
-			ic->ic_stats.is_ccmp_dec_errs++;
-		ifp->if_ierrors++;
+		/* Frame was damaged in transmission or in the chip, discard it. */
+		counter_u64_add(usc->sc_sc.sc_ic.ic_ierrors, 1);
 		goto skip;
 	}
-#else
-//	printf("Need to complete this\n");
-#endif
 	m_adj(m, sizeof(*rs));	/* Strip Rx status. */
 
 	/* Grab a reference to the source node. */
@@ -3251,6 +3275,7 @@ athn_usb_rx_frame(struct athn_usb_softc *usc, struct mbuf *m, struct mbufq *ml)
 	m_adj(m, -IEEE80211_CRC_LEN);
 
 	/* Send the frame to the 802.11 layer. */
+	memset(&rxi, 0, sizeof(rxi));
 	rxi.r_flags = IEEE80211_R_NF | IEEE80211_R_RSSI;
 	rxi.c_nf = AR_USB_DEFAULT_NF; // XXX Apparently Linux might do this correctly
 	rxi.c_rssi = rs->rs_rssi;
@@ -3497,20 +3522,15 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 	wh = mtod(m, struct ieee80211_frame *);
 
 	if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
-		printf("Condition 1, this is not unimplemented, needs to be un-if 0\n");
-#if 0
-		k = ieee80211_get_txkey(ic, wh, ni);
-		if (k->k_cipher == IEEE80211_CIPHER_CCMP) {
-			u_int hdrlen = ieee80211_get_hdrlen(wh);
-			if (ar5008_ccmp_encap(m, hdrlen, k) != 0)
-				return (ENOBUFS);
-		} else {
-			if ((m = ieee80211_encrypt(ic, m, k)) == NULL)
-				return (ENOBUFS);
-			k = NULL; /* skip hardware crypto further below */
+		k = ieee80211_crypto_encap(ni, m);
+		if (k == NULL)
+			return (ENOBUFS);
+		if (k->wk_flags & IEEE80211_KEY_SWCRYPT) {
+			printf("DEBUG: We are doing software encryption\n");
+			k = NULL;	/* encrypted in software; no hardware key */
 		}
+		/* in case packet header moved, reset pointer */
 		wh = mtod(m, struct ieee80211_frame *);
-#endif
 	}
 	if (IEEE80211_QOS_HAS_SEQ(wh)) {
 		printf("Has QOS\n");
@@ -3932,24 +3952,24 @@ athn_usb_init(struct athn_softc *sc)
 	switch (ic->ic_opmode) {
 	case IEEE80211_M_STA:
 		printf("IEEE80211_M_STA condition\n");
-		hvif.opmode = htobe32(AR_HTC_M_STA);
+		hvif.opmode = AR_HTC_M_STA;
 		break;
 	case IEEE80211_M_MONITOR:
 		printf("IEEE80211_M_MONITOR condition\n");
-		hvif.opmode = htobe32(AR_HTC_M_MONITOR);
+		hvif.opmode = AR_HTC_M_MONITOR;
 		break;
 #ifndef IEEE80211_STA_ONLY
 	case IEEE80211_M_IBSS:
 		printf("IEEE80211_M_IBSS condition\n");
-		hvif.opmode = htobe32(AR_HTC_M_IBSS);
+		hvif.opmode = AR_HTC_M_IBSS;
 		break;
 	case IEEE80211_M_AHDEMO:
 		printf("IEEE80211_M_AHDEMO condition\n");
-		hvif.opmode = htobe32(AR_HTC_M_AHDEMO);
+		hvif.opmode = AR_HTC_M_AHDEMO;
 		break;
 	case IEEE80211_M_HOSTAP:
 		printf("IEEE80211_M_HOSTAP condition\n");
-		hvif.opmode = htobe32(AR_HTC_M_HOSTAP);
+		hvif.opmode = AR_HTC_M_HOSTAP;
 		break;
 	default:
 		printf("Go to failure condition\n");
