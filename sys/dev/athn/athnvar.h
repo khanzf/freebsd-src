@@ -609,6 +609,12 @@ struct athn_softc {
 	int16_t				cca_nom_5g;
 	/* Noise floor reported with received frames, as Linux ah->noise. */
 	int8_t				noise;
+	/*
+	 * Hardware MAC address and BSSID mask for all vaps, as Linux
+	 * common->macaddr and common->bssidmask.
+	 */
+	uint8_t				hw_macaddr[IEEE80211_ADDR_LEN];
+	uint8_t				bssid_mask[IEEE80211_ADDR_LEN];
 	struct {
 		int16_t	nf[AR_MAX_CHAINS];
 		int16_t	nf_ext[AR_MAX_CHAINS];
@@ -683,6 +689,8 @@ struct athn_vap {
 	struct cdev			*cdev; // Used to store character device handlers
 	// Delete this later
 	int		(*newstate)(struct ieee80211vap *, enum ieee80211_state, int);
+	/* Firmware VAP slot (USB), as Linux ath9k_htc_vif index. */
+	int		index;
 };
 
 int		athn_newstate(struct ieee80211vap *, enum ieee80211_state,
