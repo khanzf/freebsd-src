@@ -225,6 +225,12 @@ athn_config_ht(struct athn_softc *sc)
 		ntxstreams = MIN(ntxstreams, 2);
 		nrxstreams = MIN(nrxstreams, 2);
 	}
+	/*
+	 * Tell net80211 how many streams the hardware has. If these
+	 * are left at 0, ieee80211_ifattach() assumes 2T2R.
+	 */
+	ic->ic_txstream = ntxstreams;
+	ic->ic_rxstream = nrxstreams;
 	/* Set supported HT rates. */
 //	if (ic->ic_flags_ven & IEEE80211_F_NOMIMO)
 //		ntxstreams = nrxstreams = 1;
