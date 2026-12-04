@@ -416,8 +416,11 @@ struct ar_rx_status {
 
 #define ATHN_USB_HOST_CMD_RING_COUNT	32
 
-/*#define ATHN_USB_RXBUFSZ	(8 * 1024)	 XXX Linux 16K */
-#define ATHN_USB_RXBUFSZ	0x200
+/*
+ * Rx transfer size, as Linux MAX_RX_BUF_SIZE. One transfer can carry several
+ * frames, and the USB stack splits it into 512-byte packets.
+ */
+#define ATHN_USB_RXBUFSZ	(16 * 1024)
 #define ATHN_USB_TXBUFSZ			\
 	((sizeof(struct ar_stream_hdr) +	\
 	  sizeof(struct ar_htc_frame_hdr) +	\
@@ -432,6 +435,7 @@ struct athn_usb_rx_stream {
 	struct mbuf	*m;
 	int		moff;
 	int		left;
+	int		pad;	/* Padding after the frame in progress */
 };
 
 struct athn_usb_bulk_rx_data {

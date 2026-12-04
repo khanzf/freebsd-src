@@ -355,7 +355,7 @@ static const struct usb_config athn_config_common[ATHN_N_TRANSFERS] = {
 			.pipe_bof = 1
 		},
 		.callback = athn_usb_data_rx_callback,
-		.bufsize = ATHN_USB_RXBUFSZ,	// 512 bytes
+		.bufsize = ATHN_USB_RXBUFSZ,
 		.interval = USB_DEFAULT_INTERVAL,
 	},
 	[ATHN_RX_INTR] = {
@@ -3478,8 +3478,13 @@ athn_usb_rxeof(struct athn_usb_bulk_rx_data *data, int len, struct mbufq *ml)
 				athn_usb_rx_frame(usc, stream->m, ml);
 				stream->m = NULL;
 			}
-			/* Next header is 32-bit aligned. */
-			off = (stream->left + 3) & ~3;
+			/*
+			 * Next header is 32-bit aligned. The padding comes from
+			 * the full frame length, as Linux does, because the
+			 * previous transfer may not have ended on a 4-byte
+			 * boundary.
+			 */
+			off = stream->left + stream->pad;
 			buf += off;
 			len -= off;
 			stream->left = 0;
@@ -3495,7 +3500,11 @@ athn_usb_rxeof(struct athn_usb_bulk_rx_data *data, int len, struct mbufq *ml)
 		}
 	}
 	KASSERT(stream->left == 0, ("stream->left is not 0"));
-	while (len >= sizeof(*hdr)) {
+	/*
+	 * len goes negative when the padding of the last frame runs past the
+	 * end of the transfer. Compare as int so that ends the loop.
+	 */
+	while (len >= (int)sizeof(*hdr)) {
 		hdr = (struct ar_stream_hdr *)buf;
 
 
@@ -3537,6 +3546,7 @@ athn_usb_rxeof(struct athn_usb_bulk_rx_data *data, int len, struct mbufq *ml)
 				stream->moff = len;
 			}
 			stream->left = pktlen - len;
+			stream->pad = ((pktlen + 3) & ~3) - pktlen;
 			goto resubmit;
 		}
 		if (__predict_true(m != NULL)) {
