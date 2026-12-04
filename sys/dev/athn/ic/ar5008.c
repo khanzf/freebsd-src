@@ -2079,8 +2079,6 @@ ar5008_set_rxchains(struct athn_softc *sc)
 void
 ar5008_read_noisefloor(struct athn_softc *sc, int16_t *nf, int16_t *nf_ext)
 {
-	printf("%s unimplemented\n", __func__);
-#if 0
 /* Sign-extends 9-bit value (assumes upper bits are zeroes). */
 #define SIGN_EXT(v)	(((v) ^ 0x100) - 0x100)
 	uint32_t reg;
@@ -2102,14 +2100,11 @@ ar5008_read_noisefloor(struct athn_softc *sc, int16_t *nf, int16_t *nf_ext)
 		nf_ext[i] = SIGN_EXT(nf_ext[i]);
 	}
 #undef SIGN_EXT
-#endif // This is the FreeBSD addition endif
 }
 
 void
 ar5008_write_noisefloor(struct athn_softc *sc, int16_t *nf, int16_t *nf_ext)
 {
-	printf("%s unimplemented\n", __func__);
-#if 0
 	uint32_t reg;
 	int i;
 
@@ -2123,15 +2118,11 @@ ar5008_write_noisefloor(struct athn_softc *sc, int16_t *nf, int16_t *nf_ext)
 		AR_WRITE(sc, AR_PHY_EXT_CCA(i), reg);
 	}
 	AR_WRITE_BARRIER(sc);
-#endif
 }
 
 int
 ar5008_get_noisefloor(struct athn_softc *sc)
 {
-	printf("%s unimplemented\n", __func__);
-	return 0;
-#if 0
 	int16_t nf[AR_MAX_CHAINS], nf_ext[AR_MAX_CHAINS];
 	int i;
 
@@ -2150,7 +2141,6 @@ ar5008_get_noisefloor(struct athn_softc *sc)
 	if (++sc->nf_hist_cur >= ATHN_NF_CAL_HIST_MAX)
 		sc->nf_hist_cur = 0;
 	return 1;
-#endif
 }
 
 void
