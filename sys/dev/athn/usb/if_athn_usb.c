@@ -334,7 +334,8 @@ static const struct usb_config athn_config_common[ATHN_N_TRANSFERS] = {
 			.pipe_bof = 1
 		},
 		.callback = athn_usb_data_tx_callback,
-		.bufsize = 0x200,	// 512 bytes
+		/* Large enough for one full-size data frame with headers. */
+		.bufsize = ATHN_USB_TXBUFSZ,
 		.interval = USB_DEFAULT_INTERVAL,
 	},
 	[ATHN_RX_DATA] = {
@@ -509,7 +510,19 @@ tr_setup:
 		usbd_transfer_submit(xfer);
 		break;
 	default: /* Error */
-		printf("Error occured!\n");
+		device_printf(usc->sc_sc.sc_dev, "Tx transfer failed: %s\n",
+		    usbd_errstr(error));
+		/* Drop the frame and return its buffer to the free list. */
+		data = STAILQ_FIRST(&usc->usc_tx_active);
+		if (data != NULL) {
+			STAILQ_REMOVE_HEAD(&usc->usc_tx_active, next);
+			STAILQ_INSERT_TAIL(&usc->usc_tx_inactive, data, next);
+		}
+		/* Keep sending queued frames unless the transfer was stopped. */
+		if (error != USB_ERR_CANCELLED) {
+			usbd_xfer_set_stall(xfer);
+			goto tr_setup;
+		}
 		break;
 	}
 
@@ -2449,6 +2462,10 @@ athn_usb_node_set_rates(struct athn_usb_softc *usc, struct ieee80211_node *ni)
 
 		if (maxmcs > 8 && j > 8)	/* dual-stream MIMO rates */
 			rate.capflags |= htobe32(AR_RC_DS_FLAG);
+		/* Use short GI if both sides support it, as Linux does. */
+		if ((ni->ni_htcap & IEEE80211_HTCAP_SHORTGI20) &&
+		    (ni->ni_vap->iv_flags_ht & IEEE80211_FHT_SHORTGI20))
+			rate.capflags |= htobe32(AR_RC_SGI_FLAG);
 	}
 
 	return (athn_usb_wmi_xcmd(usc, AR_WMI_CMD_RC_RATE_UPDATE,
@@ -3478,6 +3495,7 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 	uint8_t *frm;
 	uint16_t qos;
 	uint8_t qid, tid = 0;
+	int hdrlen, padsize;
 //	int hasqos, xferlen, error;
 
 	ATHN_LOCK_ASSERT(sc);
@@ -3499,7 +3517,7 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 		printf("Has QOS\n");
 		qos = ((const struct ieee80211_qosframe *)wh)->i_qos[0];
 		tid = qos & IEEE80211_QOS_TID;
-		qid = WME_AC_TO_TID(tid);
+		qid = TID_TO_WME_AC(tid);
 	} else {
 		qid = WME_AC_BE;
 	}
@@ -3599,9 +3617,25 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 		txm->cookie = an->sta_index;
 		frm = (uint8_t *)&txm[1];
 	}
-	/* Copy payload. */
-	m_copydata(m, 0, m->m_pkthdr.len, frm);
-	frm += m->m_pkthdr.len;
+	/*
+	 * Copy the frame. The hardware expects the payload to start on a
+	 * 4-byte boundary and strips the padding after the 802.11 header
+	 * before transmitting. QoS data headers are 26 bytes, so they need 2
+	 * bytes of padding. Linux ath9k_htc pads the same way.
+	 */
+	hdrlen = ieee80211_anyhdrsize(wh);
+	padsize = hdrlen & 3;
+	if (padsize != 0 && m->m_pkthdr.len > hdrlen) {
+		m_copydata(m, 0, hdrlen, frm);
+		frm += hdrlen;
+		memset(frm, 0, padsize);
+		frm += padsize;
+		m_copydata(m, hdrlen, m->m_pkthdr.len - hdrlen, frm);
+		frm += m->m_pkthdr.len - hdrlen;
+	} else {
+		m_copydata(m, 0, m->m_pkthdr.len, frm);
+		frm += m->m_pkthdr.len;
+	}
 //	m_freem(m); // Done in athn_usb_raw_xmit <-- Wait, do I need this??
 
 	/* Finalize headers. */
