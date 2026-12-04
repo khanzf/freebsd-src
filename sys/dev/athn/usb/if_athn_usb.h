@@ -412,6 +412,10 @@ struct ar_rx_status {
  * Driver definitions.
  */
 #define ATHN_USB_RX_LIST_COUNT	1
+/* Taken from Linux ATH9K_HTC_MAX_VIF */
+#define ATHN_USB_MAX_VAP		2
+/* athn_node.sta_index of a node that is not in the firmware table. */
+#define ATHN_USB_NODE_NONE		0xff
 /*
  * Tx aggregation, as Linux ath9k_htc: one USB transfer carries up to
  * ATHN_USB_TX_AGGR_NUM frames in at most ATHN_USB_TX_AGGR_SZ bytes
@@ -570,6 +574,16 @@ struct athn_usb_softc {
 	 * slot at this index is available.
 	 */
 	uint8_t				free_node_slots;
+	/*
+	 * VAP slots, as Linux priv->vif_slot. vif_slots has a bit for every
+	 * vap. fw_vif_slots has a bit for every VAP that exists in the
+	 * firmware, with the index of its own node in vif_sta, as Linux
+	 * vif_sta_pos.
+	 */
+	uint8_t				vif_slots;
+	uint8_t				fw_vif_slots;
+	uint8_t				vif_sta[ATHN_USB_MAX_VAP];
+	uint8_t				vif_addr[ATHN_USB_MAX_VAP][IEEE80211_ADDR_LEN];
 
 	void				(*node_free)(struct ieee80211_node *);
 	int				sc_key_tasks;
@@ -589,5 +603,3 @@ struct athn_usb_newauth_cb_arg {
 	uint16_t seq;
 };
 
-/* Taken from Linux ATH9K_HTC_MAX_VIF */
-#define ATHN_USB_MAX_VAP		2

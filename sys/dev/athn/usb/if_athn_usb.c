@@ -226,6 +226,12 @@ void		athn_rx_start(struct athn_softc *);
 void		athn_set_sta_timers(struct athn_softc *);
 void		athn_set_hostap_timers(struct athn_softc *);
 void		athn_set_opmode(struct athn_softc *);
+void		athn_set_mac_bssid_mask(struct athn_softc *);
+void		athn_usb_update_opmode(struct athn_usb_softc *);
+void		athn_usb_update_macaddr(struct athn_usb_softc *);
+int		athn_usb_vap_fw_create(struct athn_usb_softc *, struct athn_vap *);
+void		athn_usb_vap_fw_remove(struct athn_usb_softc *, int);
+int		athn_usb_is_vif_sta(struct athn_usb_softc *, int);
 void		athn_set_bss(struct athn_softc *, struct ieee80211_node *);
 void		athn_periodic_calib(struct athn_softc *);
 void		athn_start_noisefloor_calib(struct athn_softc *, int);
@@ -894,6 +900,197 @@ athn_usb_detach(device_t self)
 	return (0);
 }
 
+/*
+ * Firmware VAPs follow net80211 vaps, as Linux ath9k_htc_add_interface()
+ * and ath9k_htc_remove_interface() do. A vap gets a VAP slot when it is
+ * created. Its firmware VAP and own node exist only while the device runs,
+ * since athn_usb_stop() removes them all and athn_usb_init() creates them
+ * again for every vap.
+ */
+
+/*
+ * Pick the hardware operating mode from all vaps, as Linux
+ * ath9k_htc_set_opmode(). With only monitor vaps it stays monitor.
+ */
+void
+athn_usb_update_opmode(struct athn_usb_softc *usc)
+{
+	struct ieee80211com *ic = &usc->sc_sc.sc_ic;
+	struct ieee80211vap *vap;
+	int nibss = 0, nap = 0, nsta = 0, nmon = 0;
+
+	TAILQ_FOREACH(vap, &ic->ic_vaps, iv_next) {
+		switch (vap->iv_opmode) {
+		case IEEE80211_M_IBSS:
+		case IEEE80211_M_AHDEMO:
+			nibss++;
+			break;
+		case IEEE80211_M_HOSTAP:
+			nap++;
+			break;
+		case IEEE80211_M_MONITOR:
+			nmon++;
+			break;
+		default:
+			nsta++;
+			break;
+		}
+	}
+	if (nibss > 0)
+		ic->ic_opmode = IEEE80211_M_IBSS;
+	else if (nap > 0)
+		ic->ic_opmode = IEEE80211_M_HOSTAP;
+	else if (nsta > 0)
+		ic->ic_opmode = IEEE80211_M_STA;
+	else if (nmon > 0)
+		ic->ic_opmode = IEEE80211_M_MONITOR;
+}
+
+/*
+ * Pick the hardware MAC address and BSSID mask from all vaps, as Linux
+ * ath9k_htc_set_mac_bssid_mask(). The first vap gives the address, and the
+ * mask clears every bit in which another vap address differs from it.
+ */
+void
+athn_usb_update_macaddr(struct athn_usb_softc *usc)
+{
+	struct athn_softc *sc = &usc->sc_sc;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211vap *vap;
+	const uint8_t *hw = NULL;
+	int i;
+
+	memset(sc->bssid_mask, 0xff, sizeof(sc->bssid_mask));
+	TAILQ_FOREACH(vap, &ic->ic_vaps, iv_next) {
+		if (hw == NULL) {
+			hw = vap->iv_myaddr;
+			continue;
+		}
+		for (i = 0; i < IEEE80211_ADDR_LEN; i++)
+			sc->bssid_mask[i] &= ~(hw[i] ^ vap->iv_myaddr[i]);
+	}
+	IEEE80211_ADDR_COPY(sc->hw_macaddr, hw != NULL ? hw : ic->ic_macaddr);
+}
+
+/* Return 1 if sta_index is the own node of a firmware VAP. */
+int
+athn_usb_is_vif_sta(struct athn_usb_softc *usc, int sta_index)
+{
+	int i;
+
+	for (i = 0; i < ATHN_USB_MAX_VAP; i++) {
+		if ((usc->fw_vif_slots & (1 << i)) &&
+		    usc->vif_sta[i] == sta_index)
+			return (1);
+	}
+	return (0);
+}
+
+/*
+ * Create the firmware VAP of a vap and its own node, which carries
+ * management frames before association, as Linux
+ * ath9k_htc_add_interface().
+ */
+int
+athn_usb_vap_fw_create(struct athn_usb_softc *usc, struct athn_vap *avp)
+{
+	struct athn_softc *sc = &usc->sc_sc;
+	struct ieee80211vap *vap = &avp->vap;
+	struct ar_htc_target_vif hvif;
+	struct ar_htc_target_sta sta;
+	int error, sta_index;
+
+	ATHN_LOCK_ASSERT(sc);
+
+	if (usc->fw_vif_slots & (1 << avp->index))
+		return (0);
+	if (usc->free_node_slots == 0)
+		return (ENOBUFS);
+	sta_index = ffs(usc->free_node_slots) - 1;
+
+	memset(&hvif, 0, sizeof(hvif));
+	hvif.index = avp->index;
+	IEEE80211_ADDR_COPY(hvif.myaddr, vap->iv_myaddr);
+	switch (vap->iv_opmode) {
+	case IEEE80211_M_STA:
+		hvif.opmode = AR_HTC_M_STA;
+		break;
+	case IEEE80211_M_MONITOR:
+		hvif.opmode = AR_HTC_M_MONITOR;
+		break;
+	case IEEE80211_M_IBSS:
+		hvif.opmode = AR_HTC_M_IBSS;
+		break;
+	case IEEE80211_M_AHDEMO:
+		hvif.opmode = AR_HTC_M_AHDEMO;
+		break;
+	case IEEE80211_M_HOSTAP:
+		hvif.opmode = AR_HTC_M_HOSTAP;
+		break;
+	default:
+		return (EINVAL);
+	}
+	hvif.rtsthreshold = htobe16(2304);	/* As Linux */
+	error = athn_usb_wmi_xcmd(usc, AR_WMI_CMD_VAP_CREATE,
+	    &hvif, sizeof(hvif), NULL);
+	if (error != 0)
+		return (error);
+
+	memset(&sta, 0, sizeof(sta));
+	IEEE80211_ADDR_COPY(sta.macaddr, vap->iv_myaddr);
+	sta.sta_index = sta_index;
+	sta.is_vif_sta = 1;
+	sta.vif_index = avp->index;
+	sta.maxampdu = 0xffff;
+	error = athn_usb_wmi_xcmd(usc, AR_WMI_CMD_NODE_CREATE,
+	    &sta, sizeof(sta), NULL);
+	if (error != 0) {
+		(void)athn_usb_wmi_xcmd(usc, AR_WMI_CMD_VAP_REMOVE,
+		    &hvif, sizeof(hvif), NULL);
+		return (error);
+	}
+
+	usc->free_node_slots &= ~(1 << sta_index);
+	usc->vif_sta[avp->index] = sta_index;
+	IEEE80211_ADDR_COPY(usc->vif_addr[avp->index], vap->iv_myaddr);
+	usc->fw_vif_slots |= (1 << avp->index);
+	device_printf(sc->sc_dev, "VAP %d (%6D) created with node %d\n",
+	    avp->index, vap->iv_myaddr, ":", sta_index);
+	return (0);
+}
+
+/*
+ * Remove a firmware VAP and its own node, as Linux
+ * ath9k_htc_remove_interface(). Does nothing if the VAP is not in the
+ * firmware.
+ */
+void
+athn_usb_vap_fw_remove(struct athn_usb_softc *usc, int index)
+{
+	struct athn_softc *sc = &usc->sc_sc;
+	struct ar_htc_target_vif hvif;
+	uint8_t sta_index;
+
+	ATHN_LOCK_ASSERT(sc);
+
+	if (!(usc->fw_vif_slots & (1 << index)))
+		return;
+
+	sta_index = usc->vif_sta[index];
+	(void)athn_usb_wmi_xcmd(usc, AR_WMI_CMD_NODE_REMOVE,
+	    &sta_index, sizeof(sta_index), NULL);
+	usc->free_node_slots |= (1 << sta_index);
+
+	memset(&hvif, 0, sizeof(hvif));
+	hvif.index = index;
+	IEEE80211_ADDR_COPY(hvif.myaddr, usc->vif_addr[index]);
+	(void)athn_usb_wmi_xcmd(usc, AR_WMI_CMD_VAP_REMOVE,
+	    &hvif, sizeof(hvif), NULL);
+	usc->fw_vif_slots &= ~(1 << index);
+	device_printf(sc->sc_dev, "VAP %d removed with node %d\n", index,
+	    sta_index);
+}
+
 static void
 athn_usb_vap_delete(struct ieee80211vap *vap)
 {
@@ -905,6 +1102,24 @@ athn_usb_vap_delete(struct ieee80211vap *vap)
 	printf("Running %s %d\n", __func__, __LINE__);
 	ieee80211_vap_detach(vap);
 	printf("Post %s %d\n", __func__, __LINE__);
+
+	/*
+	 * The vap is stopped and out of ic_vaps. Remove its firmware VAP if
+	 * it has one, free its slot, and update the hardware for the vaps
+	 * that are left.
+	 */
+	ATHN_LOCK(sc);
+	if (sc->sc_attached)
+		athn_usb_vap_fw_remove(usc, avp->index);
+	usc->vif_slots &= ~(1 << avp->index);
+	athn_usb_update_opmode(usc);
+	athn_usb_update_macaddr(usc);
+	if (sc->sc_running && sc->sc_attached) {
+		athn_set_opmode(sc);
+		athn_set_mac_bssid_mask(sc);
+	}
+	ATHN_UNLOCK(sc);
+
 	free(avp, M_80211_VAP);
 	if (usc->nvaps <= 0)
 		usc->nvaps = 0;
@@ -920,7 +1135,8 @@ athn_usb_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit
 {
 //	struct athn_softc *sc = ic->ic_softc;
 	struct athn_vap *avp;
-	struct ieee80211vap *vap;
+	struct ieee80211vap *vap, *ovap;
+	uint8_t macaddr[IEEE80211_ADDR_LEN];
         struct athn_softc *sc = ic->ic_softc;
         struct athn_usb_softc *usc = (struct athn_usb_softc *)sc;
 //	struct athn_usb_softc *usc = ic->ic_softc;
@@ -940,6 +1156,29 @@ athn_usb_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit
 
 	if (opmode == IEEE80211_M_MONITOR) {
 		printf("Device is monitor mode\n");
+	}
+
+	/*
+	 * The chip has one MAC address register and a BSSID mask, so it
+	 * accepts frames for every address that matches in the bits the mask
+	 * keeps. Each address bit in which two vaps differ doubles the number
+	 * of addresses the chip accepts and acknowledges. Unless an address
+	 * was given with wlanaddr, derive the address of a second vap from
+	 * the first one by flipping the locally administered bit. The two
+	 * addresses then differ in one bit, the smallest possible mask, and
+	 * the new address cannot match a globally assigned address.
+	 */
+	IEEE80211_ADDR_COPY(macaddr, mac);
+	if (!(flags & IEEE80211_CLONE_MACADDR)) {
+		IEEE80211_LOCK(ic);
+		ovap = TAILQ_FIRST(&ic->ic_vaps);
+		if (ovap != NULL) {
+			IEEE80211_ADDR_COPY(macaddr, ovap->iv_myaddr);
+			macaddr[0] ^= 0x02;
+		}
+		IEEE80211_UNLOCK(ic);
+		if (ovap != NULL)
+			flags |= IEEE80211_CLONE_BSSID;
 	}
 
 	avp = malloc(sizeof(struct athn_vap), M_80211_VAP, M_WAITOK | M_ZERO);
@@ -973,8 +1212,26 @@ athn_usb_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit
 */
 
 	ieee80211_vap_attach(vap, ieee80211_media_change, //ieee80211_media_change,
-		ieee80211_media_status, mac);
-	ic->ic_opmode = opmode;
+		ieee80211_media_status, macaddr);
+
+	/*
+	 * Take a VAP slot. If the device already runs, create the firmware
+	 * VAP now, as Linux ath9k_htc_add_interface(). Otherwise
+	 * athn_usb_init() creates it when the device comes up.
+	 */
+	ATHN_LOCK(sc);
+	avp->index = ffs(~usc->vif_slots & ((1 << ATHN_USB_MAX_VAP) - 1)) - 1;
+	usc->vif_slots |= (1 << avp->index);
+	athn_usb_update_opmode(usc);
+	athn_usb_update_macaddr(usc);
+	if (sc->sc_running) {
+		if (athn_usb_vap_fw_create(usc, avp) != 0)
+			device_printf(sc->sc_dev,
+			    "could not create firmware VAP %d\n", avp->index);
+		athn_set_opmode(sc);
+		athn_set_mac_bssid_mask(sc);
+	}
+	ATHN_UNLOCK(sc);
 
 	/* BUS-specific additions */
 	//vap->iv_key_delete = sc->sc_key_delete;
@@ -2155,7 +2412,7 @@ athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
 
 	switch(ostate) {
 	case IEEE80211_S_RUN:
-		if (ic->ic_opmode == IEEE80211_M_STA) {
+		if (vap->iv_opmode == IEEE80211_M_STA) {
 			athn_usb_remove_node(usc, vap->iv_bss);
 			reg = AR_READ(sc, AR_RX_FILTER);
 			reg = (reg & ~AR_RX_FILTER_MYBEACON) |
@@ -2177,7 +2434,13 @@ athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
 	switch (nstate) {
 	case IEEE80211_S_INIT:
 		printf("nstate is IEEE80211_S_INIT\n");
-		athn_set_led(sc, 0);
+		/*
+		 * Vaps also go to INIT when they are deleted during detach,
+		 * after athn_usb_stop() has powered the chip down. The LED is
+		 * off then and the GPIO register cannot be read.
+		 */
+		if (sc->sc_running)
+			athn_set_led(sc, 0);
 		break;
 	case IEEE80211_S_SCAN:
 		printf("nstate is IEEE80211_S_SCAN\n");
@@ -2207,10 +2470,10 @@ athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
 
 		athn_set_led(sc, 1);
 
-		if (ic->ic_opmode == IEEE80211_M_MONITOR)
+		if (vap->iv_opmode == IEEE80211_M_MONITOR)
 			break;
 
-		if (ic->ic_opmode == IEEE80211_M_STA) {
+		if (vap->iv_opmode == IEEE80211_M_STA) {
 			/* Create node entry for our BSS */
 			error = athn_usb_create_node(usc, vap->iv_bss);
 			if (error)
@@ -2284,7 +2547,7 @@ athn_usb_newassoc_cb(struct athn_usb_softc *usc, void *arg)
 		return;
 
 	/* NB: Node may have left before we got scheduled. */
-	if (an->sta_index != 0)
+	if (an->sta_index != ATHN_USB_NODE_NONE)
 		(void)athn_usb_node_set_rates(usc, ni);
 //	ieee80211_release_node(ic, ni);
 }
@@ -2302,6 +2565,7 @@ athn_usb_node_alloc(struct ieee80211vap *vap, const uint8_t mac[IEEE80211_ADDR_L
 		return NULL;
 	}
 	an->vap = vap;
+	an->sta_index = ATHN_USB_NODE_NONE;
 	return (struct ieee80211_node *)an;
 }
 
@@ -2315,7 +2579,7 @@ athn_usb_count_active_sta(void *arg, struct ieee80211_node *ni)
 	int *nsta = arg;
 	struct athn_node *an = (struct athn_node *)ni;
 
-	if (an->sta_index == 0)
+	if (an->sta_index == ATHN_USB_NODE_NONE)
 		return;
 
 	if ((ni->ni_state == IEEE80211_STA_AUTH ||
@@ -2344,7 +2608,7 @@ athn_usb_newauth(struct ieee80211com *ic, struct ieee80211_node *ni,
 	if (ic->ic_opmode != IEEE80211_M_HOSTAP)
 		return 0;
 
-	if (!isnew && an->sta_index != 0) /* already in firmware table */
+	if (!isnew && an->sta_index != ATHN_USB_NODE_NONE) /* already in firmware table */
 		return 0;
 
 	/* Check if we have room in the firmware table. */
@@ -2383,7 +2647,7 @@ athn_usb_node_free(struct ieee80211_node *ni)
 	 * Remove the node from the firmware table in a process context.
 	 * Pass an index rather than the pointer which we will free.
 	 */
-	if (an->sta_index != 0)
+	if (an->sta_index != ATHN_USB_NODE_NONE)
 		athn_usb_do_async(usc, athn_usb_node_free_cb,
 		    &an->sta_index, sizeof(an->sta_index));
 	usc->node_free(ni);
@@ -2496,9 +2760,9 @@ athn_usb_clean_nodes(void *arg, struct ieee80211_node *ni)
 
 	/*
 	 * Don't remove the default node (used for management frames).
-	 * Nodes which are not in the firmware table also have index zero.
+	 * Nodes which are not in the firmware table have ATHN_USB_NODE_NONE.
 	 */
-	if (an->sta_index == 0)
+	if (an->sta_index == ATHN_USB_NODE_NONE)
 		return;
 
 	/* Remove non-associated nodes. */
@@ -2543,6 +2807,7 @@ athn_usb_create_node(struct athn_usb_softc *usc, struct ieee80211_node *ni)
 	IEEE80211_ADDR_COPY(sta.macaddr, ni->ni_macaddr);
 	IEEE80211_ADDR_COPY(sta.bssid, ni->ni_bssid);
 	sta.sta_index = sta_index;
+	sta.vif_index = ((struct athn_vap *)an->vap)->index;
 	sta.maxampdu = 0xffff;
 	if (ni->ni_flags & IEEE80211_NODE_HT)
 		sta.flags |= htobe16(AR_HTC_STA_HT);
@@ -2612,8 +2877,8 @@ athn_usb_remove_node(struct athn_usb_softc *usc, struct ieee80211_node *ni)
 
 	ATHN_LOCK_ASSERT(sc);
 
-	/* Index 0 is our own default node, which is never removed here. */
-	if (an->sta_index == 0)
+	/* Nothing to do for a node that is not in the firmware table. */
+	if (an->sta_index == ATHN_USB_NODE_NONE)
 		return (0);
 
 	error = athn_usb_wmi_xcmd(usc, AR_WMI_CMD_NODE_REMOVE,
@@ -2628,7 +2893,7 @@ athn_usb_remove_node(struct athn_usb_softc *usc, struct ieee80211_node *ni)
 	    an->sta_index, ni->ni_macaddr, ":");
 
 	usc->free_node_slots |= (1 << an->sta_index);
-	an->sta_index = 0;
+	an->sta_index = ATHN_USB_NODE_NONE;
 	return (0);
 }
 
@@ -3645,6 +3910,8 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 	uint16_t qos;
 	uint8_t qid, tid = 0;
 	int hdrlen, padsize;
+	struct athn_vap *avp = (struct athn_vap *)vap;
+	uint8_t node_idx;
 //	int hasqos, xferlen, error;
 
 	ATHN_LOCK_ASSERT(sc);
@@ -3702,6 +3969,15 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 	hdr = (struct ar_stream_hdr *)data->buf;
 	hdr->tag = htole16(AR_USB_TX_STREAM_TAG);
 
+	/*
+	 * A peer that is not in the firmware table yet uses the own node of
+	 * its vap, as Linux does with vif_sta_pos.
+	 */
+	if (an->sta_index != ATHN_USB_NODE_NONE)
+		node_idx = an->sta_index;
+	else
+		node_idx = usc->vif_sta[avp->index];
+
 	htc = (struct ar_htc_frame_hdr *)&hdr[1];
 	memset(htc, 0, sizeof(*htc));
 	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA) {
@@ -3711,8 +3987,8 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 		txf = (struct ar_tx_frame *)&htc[1];
 		memset(txf, 0, sizeof(*txf));
 		txf->data_type = AR_HTC_NORMAL;
-		txf->node_idx = an->sta_index;
-		txf->vif_idx = 0;
+		txf->node_idx = node_idx;
+		txf->vif_idx = avp->index;
 		txf->tid = tid;
 		if (m->m_pkthdr.len + IEEE80211_CRC_LEN > vap->iv_rtsthreshold) {
 //			printf("Enters condition 2\n");
@@ -3748,7 +4024,7 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 			txf->key_idx = 0xff;
 		}
 
-		txf->cookie = an->sta_index;
+		txf->cookie = node_idx;
 		frm = (uint8_t *)&txf[1];
 	} else {
 //		printf("Last condition\n");
@@ -3760,10 +4036,10 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 
 		txm = (struct ar_tx_mgmt *)&htc[1];
 		memset(txm, 0, sizeof(*txm));
-		txm->node_idx = an->sta_index;
-		txm->vif_idx = 0;
+		txm->node_idx = node_idx;
+		txm->vif_idx = avp->index;
 		txm->key_idx = 0xff;
-		txm->cookie = an->sta_index;
+		txm->cookie = node_idx;
 		frm = (uint8_t *)&txm[1];
 	}
 	/*
@@ -3990,8 +4266,7 @@ athn_usb_init(struct athn_softc *sc)
 	struct athn_ops *ops = &sc->ops;
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211_channel *c, *extc;
-	struct ar_htc_target_vif hvif;
-	struct ar_htc_target_sta sta;
+	struct ieee80211vap *vap;
 	struct ar_htc_cap_target hic;
 	uint16_t mode;
 	int error;
@@ -4045,6 +4320,8 @@ athn_usb_init(struct athn_softc *sc)
 	if (error != 0)
 		goto fail;
 
+	/* athn_hw_reset() programs the MAC address and BSSID mask. */
+	athn_usb_update_macaddr(usc);
 	error = athn_hw_reset(sc, c, extc, 1);
 	if (error != 0)
 		goto fail;
@@ -4075,57 +4352,17 @@ athn_usb_init(struct athn_softc *sc)
 	athn_rx_start(sc);
 	printf("ccccc aaaabbbbb\n");
 
-	/* Create main interface on target. */
-	memset(&hvif, 0, sizeof(hvif));
-	hvif.index = 0;
-	IEEE80211_ADDR_COPY(hvif.myaddr, ic->ic_macaddr);
-	switch (ic->ic_opmode) {
-	case IEEE80211_M_STA:
-		printf("IEEE80211_M_STA condition\n");
-		hvif.opmode = AR_HTC_M_STA;
-		break;
-	case IEEE80211_M_MONITOR:
-		printf("IEEE80211_M_MONITOR condition\n");
-		hvif.opmode = AR_HTC_M_MONITOR;
-		break;
-#ifndef IEEE80211_STA_ONLY
-	case IEEE80211_M_IBSS:
-		printf("IEEE80211_M_IBSS condition\n");
-		hvif.opmode = AR_HTC_M_IBSS;
-		break;
-	case IEEE80211_M_AHDEMO:
-		printf("IEEE80211_M_AHDEMO condition\n");
-		hvif.opmode = AR_HTC_M_AHDEMO;
-		break;
-	case IEEE80211_M_HOSTAP:
-		printf("IEEE80211_M_HOSTAP condition\n");
-		hvif.opmode = AR_HTC_M_HOSTAP;
-		break;
-	default:
-		printf("Go to failure condition\n");
-		goto fail;
-#endif
+	/*
+	 * Create a firmware VAP with its own node for every vap, as Linux
+	 * ath9k_htc_add_interface() does when an interface comes up.
+	 */
+	usc->free_node_slots = 0xff;
+	usc->fw_vif_slots = 0;
+	TAILQ_FOREACH(vap, &ic->ic_vaps, iv_next) {
+		error = athn_usb_vap_fw_create(usc, (struct athn_vap *)vap);
+		if (error != 0)
+			goto fail;
 	}
-//	hvif.rtsthreshold = htobe16(ic->ic_rtsthreshold);
-	DPRINTF(("creating VAP\n"));
-	error = athn_usb_wmi_xcmd(usc, AR_WMI_CMD_VAP_CREATE,
-	    &hvif, sizeof(hvif), NULL);
-	if (error != 0)
-		goto fail;
-
-	/* Create a fake node to send management frames before assoc. */
-	memset(&sta, 0, sizeof(sta));
-	IEEE80211_ADDR_COPY(sta.macaddr, ic->ic_macaddr);
-	sta.sta_index = 0;
-	sta.is_vif_sta = 1;
-	sta.vif_index = hvif.index;
-	sta.maxampdu = 0xffff;
-	DPRINTF(("creating default node\n"));
-	error = athn_usb_wmi_xcmd(usc, AR_WMI_CMD_NODE_CREATE,
-	    &sta, sizeof(sta), NULL);
-	if (error != 0)
-		goto fail;
-	usc->free_node_slots = ~(1 << sta.sta_index);
 
 	/* Update target capabilities. */
 	memset(&hic, 0, sizeof(hic));
@@ -4203,8 +4440,7 @@ void
 athn_usb_stop(struct athn_softc *sc)
 {
 	struct athn_usb_softc *usc = (struct athn_usb_softc *)sc;
-	struct ieee80211com *ic = &sc->sc_ic;
-	struct ar_htc_target_vif hvif;
+	int i;
 	uint8_t sta_index;
 
 	printf("Calling athn_usb_stop\n");
@@ -4242,20 +4478,17 @@ athn_usb_stop(struct athn_softc *sc)
 	(void)athn_usb_wmi_cmd(usc, AR_WMI_CMD_STOP_RECV);
 	(void)athn_usb_wmi_cmd(usc, AR_WMI_CMD_FLUSH_RECV);
 
-	/* Remove all non-default nodes. */
-	for (sta_index = 1; sta_index < AR_USB_MAX_STA; sta_index++) {
+	/* Remove the peer nodes, then every firmware VAP with its own node. */
+	for (sta_index = 0; sta_index < AR_USB_MAX_STA; sta_index++) {
 		if (usc->free_node_slots & (1 << sta_index))
+			continue;
+		if (athn_usb_is_vif_sta(usc, sta_index))
 			continue;
 		(void)athn_usb_wmi_xcmd(usc, AR_WMI_CMD_NODE_REMOVE,
 		    &sta_index, sizeof(sta_index), NULL);
 	}
-
-	/* Remove main interface. This also invalidates our default node. */
-	memset(&hvif, 0, sizeof(hvif));
-	hvif.index = 0;
-	IEEE80211_ADDR_COPY(hvif.myaddr, ic->ic_macaddr);
-	(void)athn_usb_wmi_xcmd(usc, AR_WMI_CMD_VAP_REMOVE,
-	    &hvif, sizeof(hvif), NULL);
+	for (i = 0; i < ATHN_USB_MAX_VAP; i++)
+		athn_usb_vap_fw_remove(usc, i);
 
 	usc->free_node_slots = 0xff;
 

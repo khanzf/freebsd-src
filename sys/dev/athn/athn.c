@@ -110,6 +110,7 @@ void		athn_start_noisefloor_calib(struct athn_softc *, int);
 void		athn_calib_to(void *);
 void		athn_periodic_calib(struct athn_softc *);
 void		athn_update_noise(struct athn_softc *);
+void		athn_set_mac_bssid_mask(struct athn_softc *);
 int		athn_init_calib(struct athn_softc *,
 		    struct ieee80211_channel *, struct ieee80211_channel *);
 uint8_t		athn_chan2fbin(struct ieee80211_channel *);
@@ -371,6 +372,8 @@ athn_attach(struct athn_softc *sc)
 	callout_init(&sc->scan_to, 0);
 	callout_init(&sc->calib_to, 0);
 	sc->noise = ATHN_DEFAULT_NOISE_FLOOR;
+	IEEE80211_ADDR_COPY(sc->hw_macaddr, ic->ic_macaddr);
+	memset(sc->bssid_mask, 0xff, sizeof(sc->bssid_mask));
 
 	mbufq_init(&sc->sc_snd, ifqmaxlen);
 
@@ -586,8 +589,8 @@ athn_rx_start(struct athn_softc *sc)
 	athn_set_rxfilter(sc, rfilt);
 
 	/* Set BSSID mask. */
-	AR_WRITE(sc, AR_BSSMSKL, 0xffffffff);
-	AR_WRITE(sc, AR_BSSMSKU, 0xffff);
+	AR_WRITE(sc, AR_BSSMSKL, LE_READ_4(&sc->bssid_mask[0]));
+	AR_WRITE(sc, AR_BSSMSKU, LE_READ_2(&sc->bssid_mask[4]));
 
 	athn_set_opmode(sc);
 
@@ -2436,6 +2439,24 @@ athn_set_hostap_timers(struct athn_softc *sc)
 }
 #endif
 
+/*
+ * Program the hardware MAC address and BSSID mask, as Linux
+ * ath_hw_setbssidmask(). The chip accepts unicast frames for any address
+ * that matches hw_macaddr in the bits set in bssid_mask.
+ */
+void
+athn_set_mac_bssid_mask(struct athn_softc *sc)
+{
+	uint32_t reg;
+
+	AR_WRITE(sc, AR_STA_ID0, LE_READ_4(&sc->hw_macaddr[0]));
+	reg = AR_READ(sc, AR_STA_ID1) & ~AR_STA_ID1_SADH_M;
+	AR_WRITE(sc, AR_STA_ID1, reg | LE_READ_2(&sc->hw_macaddr[4]));
+	AR_WRITE(sc, AR_BSSMSKL, LE_READ_4(&sc->bssid_mask[0]));
+	AR_WRITE(sc, AR_BSSMSKU, LE_READ_2(&sc->bssid_mask[4]));
+	AR_WRITE_BARRIER(sc);
+}
+
 void
 athn_set_opmode(struct athn_softc *sc)
 {
@@ -2666,14 +2687,14 @@ athn_hw_reset(struct athn_softc *sc, struct ieee80211_channel *c,
 	ops->init_from_rom(sc, c, extc);
 
 	/* XXX */
-	AR_WRITE(sc, AR_STA_ID0, LE_READ_4(&ic->ic_macaddr[0]));
-	AR_WRITE(sc, AR_STA_ID1, LE_READ_2(&ic->ic_macaddr[4]) |
+	AR_WRITE(sc, AR_STA_ID0, LE_READ_4(&sc->hw_macaddr[0]));
+	AR_WRITE(sc, AR_STA_ID1, LE_READ_2(&sc->hw_macaddr[4]) |
 	    sta_id1 | AR_STA_ID1_RTS_USE_DEF | AR_STA_ID1_CRPT_MIC_ENABLE);
 
 	athn_set_opmode(sc);
 
-	AR_WRITE(sc, AR_BSSMSKL, 0xffffffff);
-	AR_WRITE(sc, AR_BSSMSKU, 0xffff);
+	AR_WRITE(sc, AR_BSSMSKL, LE_READ_4(&sc->bssid_mask[0]));
+	AR_WRITE(sc, AR_BSSMSKU, LE_READ_2(&sc->bssid_mask[4]));
 
 	/* Restore previous antenna. */
 	AR_WRITE(sc, AR_DEF_ANTENNA, def_ant);
