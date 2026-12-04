@@ -209,15 +209,22 @@ athn_config_ht(struct athn_softc *sc)
 #endif
 	ic->ic_htextcaps = 0;
 //	ic->ic_htxcaps = 0;
-#ifdef notyet
+	/*
+	 * Enable HT (802.11n) in net80211, with 20 MHz channels only. The
+	 * capabilities below follow the Linux ath9k_htc driver.
+	 */
+	ic->ic_htcaps |= IEEE80211_HTC_HT;
 	if (AR_SREV_9271(sc) || AR_SREV_9287_10_OR_LATER(sc))
-		ic->ic_htcaps |= IEEE80211_HTCAP_SGI20;
+		ic->ic_htcaps |= IEEE80211_HTCAP_SHORTGI20;
+	if (AR_SREV_9280_10_OR_LATER(sc)) {
+		/* Tx STBC needs at least two Tx chains. */
+		if (sc->ntxchains >= 2)
+			ic->ic_htcaps |= IEEE80211_HTCAP_TXSTBC;
+		ic->ic_htcaps |= IEEE80211_HTCAP_RXSTBC_1STREAM;
+	}
+#ifdef notyet
 	if (AR_SREV_9380_10_OR_LATER(sc))
 		ic->ic_htcaps |= IEEE80211_HTCAP_LDPC;
-	if (AR_SREV_9280_10_OR_LATER(sc)) {
-		ic->ic_htcaps |= IEEE80211_HTCAP_TXSTBC;
-		ic->ic_htcaps |= 1 << IEEE80211_HTCAP_RXSTBC_SHIFT;
-	}
 #endif
 	ntxstreams = sc->ntxchains;
 	nrxstreams = sc->nrxchains;
