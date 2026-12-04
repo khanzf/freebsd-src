@@ -373,6 +373,12 @@ struct athn_calib {
 
 #define ATHN_NF_CAL_HIST_MAX	5
 
+/* Noise floor reported with received frames, as Linux ath9k. */
+#define ATHN_DEFAULT_NOISE_FLOOR	(-95)	/* ATH_DEFAULT_NOISE_FLOOR */
+#define ATHN_NF_CAL_NOISE_THRESH	6	/* ATH9K_NF_CAL_NOISE_THRESH */
+/* Rx status RSSI when there is no valid measurement (ATH9K_RSSI_BAD). */
+#define ATHN_RSSI_BAD			(-128)
+
 /* Periodic calibration intervals, in ticks. */
 #define ATHN_CALIB_INTERVAL	(hz / 2)		/* Timer period */
 #define ATHN_PA_CALIB_INTERVAL	(240 * hz)	/* PA, as OpenBSD */
@@ -598,6 +604,11 @@ struct athn_softc {
 	int16_t				cca_max_2g;
 	int16_t				cca_min_5g;
 	int16_t				cca_max_5g;
+	/* Nominal noise floor, as Linux nf_2g.nominal. 0 if not known. */
+	int16_t				cca_nom_2g;
+	int16_t				cca_nom_5g;
+	/* Noise floor reported with received frames, as Linux ah->noise. */
+	int8_t				noise;
 	struct {
 		int16_t	nf[AR_MAX_CHAINS];
 		int16_t	nf_ext[AR_MAX_CHAINS];

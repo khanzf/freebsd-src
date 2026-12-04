@@ -120,6 +120,7 @@ ar9287_attach(struct athn_softc *sc)
 	sc->ops.olpc_temp_compensation = ar9287_olpc_temp_compensation;
 	sc->cca_min_2g = AR9287_PHY_CCA_MIN_GOOD_VAL_2GHZ;
 	sc->cca_max_2g = AR9287_PHY_CCA_MAX_GOOD_VAL_2GHZ;
+	sc->cca_nom_2g = AR9287_PHY_CCA_NOM_VAL_2GHZ;
 	sc->ini = &ar9287_1_1_ini;
 	sc->serdes = &ar9280_2_0_serdes;
 
