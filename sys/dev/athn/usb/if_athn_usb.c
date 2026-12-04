@@ -170,6 +170,7 @@ int		athn_set_chan(struct athn_softc *, struct ieee80211_channel *,
 int		athn_usb_switch_chan(struct athn_softc *,
 		    struct ieee80211_channel *, struct ieee80211_channel *);
 void		athn_usb_set_channel(struct ieee80211com *);
+void		athn_usb_scan_mindwell(struct ieee80211_scan_state *);
 void		athn_usb_updateedca(struct ieee80211com *);
 void		athn_usb_updateedca_cb(struct athn_usb_softc *, void *);
 void		athn_usb_updateslot(struct ieee80211com *);
@@ -999,6 +1000,7 @@ athn_usb_attachhook(device_t self)
 
 	ic->ic_raw_xmit = athn_usb_raw_xmit;
 	ic->ic_set_channel = athn_usb_set_channel;
+	//ic->ic_scan_mindwell = athn_usb_scan_mindwell;
 	// Attach VAP-specific "stuff"
 	ic->ic_vap_create = athn_usb_vap_create;
 	ic->ic_vap_delete = athn_usb_vap_delete; // Not finished
@@ -2487,6 +2489,12 @@ athn_usb_rx_enable(struct athn_softc *sc)
 {
 	AR_WRITE(sc, AR_CR, AR_CR_RXE);
 	AR_WRITE_BARRIER(sc);
+}
+
+/* I don't know what this does, but adding it here */
+void
+athn_usb_scan_mindwell(struct ieee80211_scan_state *ss)
+{
 }
 
 /*
