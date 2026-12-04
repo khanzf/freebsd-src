@@ -227,6 +227,11 @@ void		athn_set_sta_timers(struct athn_softc *);
 void		athn_set_hostap_timers(struct athn_softc *);
 void		athn_set_opmode(struct athn_softc *);
 void		athn_set_bss(struct athn_softc *, struct ieee80211_node *);
+void		athn_periodic_calib(struct athn_softc *);
+void		athn_start_noisefloor_calib(struct athn_softc *, int);
+void		athn_usb_calib_to(void *);
+void		athn_usb_calib_task(void *, int);
+void		athn_usb_calib_start(struct athn_usb_softc *);
 int		athn_hw_reset(struct athn_softc *, struct ieee80211_channel *,
 		    struct ieee80211_channel *, int);
 void		athn_updateedca(struct ieee80211com *);
@@ -653,6 +658,7 @@ athn_usb_attach(device_t self)
 	ATHN_CMDQ_LOCK_INIT(sc);
 //	TASK_INIT(&usc->cmdq_task, 0, athn_cmdq_cb, sc);
 	TASK_INIT(&usc->usc_task, 0, athn_cmdq_cb, usc);
+	TASK_INIT(&usc->usc_calib_task, 0, athn_usb_calib_task, usc);
 
 	if (athn_usb_open_pipes(usc, self) != 0)
 		goto fail;
@@ -2064,6 +2070,61 @@ athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
 }
 #endif
 
+/*
+ * The calibration timer cannot touch registers itself, because every USB
+ * register access sleeps. It queues a task that does the work instead.
+ */
+void
+athn_usb_calib_to(void *arg)
+{
+	struct athn_usb_softc *usc = arg;
+
+	taskqueue_enqueue(taskqueue_thread, &usc->usc_calib_task);
+}
+
+void
+athn_usb_calib_task(void *arg, int pending)
+{
+	struct athn_usb_softc *usc = arg;
+	struct athn_softc *sc = &usc->sc_sc;
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	ATHN_LOCK(sc);
+	if (usc->usc_calib_on == 0) {
+		ATHN_UNLOCK(sc);
+		return;
+	}
+	/* Skip while scanning, since the radio may be on another channel. */
+	if ((ic->ic_flags & IEEE80211_F_SCAN) == 0)
+		athn_periodic_calib(sc);
+	callout_reset(&sc->calib_to, ATHN_CALIB_INTERVAL, athn_usb_calib_to,
+	    usc);
+	ATHN_UNLOCK(sc);
+}
+
+/*
+ * Start periodic calibration after association, as athn_newstate() does
+ * for PCI devices.
+ */
+void
+athn_usb_calib_start(struct athn_usb_softc *usc)
+{
+	struct athn_softc *sc = &usc->sc_sc;
+
+	ATHN_LOCK_ASSERT(sc);
+
+	if (sc->sup_calib_mask != 0) {
+		memset(&sc->calib, 0, sizeof(sc->calib));
+		sc->cur_calib_mask = sc->sup_calib_mask;
+		sc->ops.do_calib(sc);
+	}
+	sc->iqcal_ticks = ticks;
+	athn_start_noisefloor_calib(sc, 1);
+	usc->usc_calib_on = 1;
+	callout_reset(&sc->calib_to, ATHN_CALIB_INTERVAL, athn_usb_calib_to,
+	    usc);
+}
+
 int
 athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
     int arg)
@@ -2081,6 +2142,10 @@ athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
 	IEEE80211_UNLOCK(ic);
 	ATHN_LOCK(sc);
 	ostate = vap->iv_state;
+
+	/* Calibration only runs in RUN. A queued task sees this and exits. */
+	usc->usc_calib_on = 0;
+	callout_stop(&sc->calib_to);
 
 	switch(ostate) {
 	case IEEE80211_S_RUN:
@@ -2170,6 +2235,7 @@ athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
 		}
 		athn_usb_wmi_xcmd(usc, AR_WMI_CMD_ENABLE_INTR,
 		    &imask, sizeof(imask), NULL);
+		athn_usb_calib_start(usc);
 		break;
 	case IEEE80211_S_CSA:
 	case IEEE80211_S_SLEEP:
@@ -4131,9 +4197,15 @@ athn_usb_stop(struct athn_softc *sc)
 
 //	ieee80211_new_state(ic, IEEE80211_S_INIT, -1);
 
+	/* Keep the calibration task from starting the timer again. */
+	ATHN_LOCK(sc);
+	usc->usc_calib_on = 0;
+	ATHN_UNLOCK(sc);
+
 	/* Drain callouts before lock */
 	callout_drain(&sc->scan_to);
 	callout_drain(&sc->calib_to);
+	taskqueue_drain(taskqueue_thread, &usc->usc_calib_task);
 
 	ATHN_LOCK(sc);
 

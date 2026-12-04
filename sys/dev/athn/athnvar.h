@@ -373,6 +373,12 @@ struct athn_calib {
 
 #define ATHN_NF_CAL_HIST_MAX	5
 
+/* Periodic calibration intervals, in ticks. */
+#define ATHN_CALIB_INTERVAL	(hz / 2)		/* Timer period */
+#define ATHN_PA_CALIB_INTERVAL	(240 * hz)	/* PA, as OpenBSD */
+#define ATHN_NF_CALIB_INTERVAL	(30 * hz)	/* Noise floor, as Linux */
+#define ATHN_IQ_CALIB_INTERVAL	(30 * hz)	/* ADC and IQ */
+
 struct athn_softc;
 
 #define ATHN_LOCK(sc)		mtx_lock(&(sc)->sc_mtx)

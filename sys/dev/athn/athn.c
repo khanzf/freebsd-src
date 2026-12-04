@@ -108,6 +108,7 @@ int		athn_nf_hist_mid(int *, int);
 void		athn_filter_noisefloor(struct athn_softc *);
 void		athn_start_noisefloor_calib(struct athn_softc *, int);
 void		athn_calib_to(void *);
+void		athn_periodic_calib(struct athn_softc *);
 int		athn_init_calib(struct athn_softc *,
 		    struct ieee80211_channel *, struct ieee80211_channel *);
 uint8_t		athn_chan2fbin(struct ieee80211_channel *);
@@ -1442,15 +1443,12 @@ athn_iter_calib(void *arg, struct ieee80211_node *ni)
 int
 athn_cap_noisefloor(struct athn_softc *sc, int nf)
 {
-	printf("%s unimplemented...\n", __func__);
-	return 1;
-#if 0
 	int16_t min, max;
 
 	if (nf == 0 || nf == -1) /* invalid measurement */
 		return AR_DEFAULT_NOISE_FLOOR;
 
-	if (IEEE80211_IS_CHAN_2GHZ(sc->sc_ic.ic_bss->ni_chan)) {
+	if (IEEE80211_IS_CHAN_2GHZ(sc->sc_ic.ic_curchan)) {
 		min = sc->cca_min_2g;
 		max = sc->cca_max_2g;
 	} else {
@@ -1464,15 +1462,11 @@ athn_cap_noisefloor(struct athn_softc *sc, int nf)
 		return max;
 
 	return nf;
-#endif
 }
 
 int
 athn_nf_hist_mid(int *nf_vals, int nvalid)
 {
-	printf("%s unimplemented...\n", __func__);
-	return 1;
-#if 0
 	int nf_sorted[ATHN_NF_CAL_HIST_MAX];
 	int i, j, nf;
 
@@ -1493,14 +1487,11 @@ athn_nf_hist_mid(int *nf_vals, int nvalid)
 	}
 
 	return nf_sorted[nvalid / 2];
-#endif
 }
 
 void
 athn_filter_noisefloor(struct athn_softc *sc)
 {
-	printf("%s unimplemented...\n", __func__);
-#if 0
 	int nf_vals[ATHN_NF_CAL_HIST_MAX];
 	int nf_ext_vals[ATHN_NF_CAL_HIST_MAX];
 	int i, cur, n;
@@ -1510,27 +1501,26 @@ athn_filter_noisefloor(struct athn_softc *sc)
 			cur = sc->nf_hist_cur - 1;
 		else
 			cur = ATHN_NF_CAL_HIST_MAX - 1;
+		/*
+		 * Walk back from the newest entry. OpenBSD walked forward,
+		 * which reads unfilled slots once the history has 3 entries.
+		 */
 		for (n = 0; n < sc->nf_hist_nvalid; n++) {
 			nf_vals[n] = sc->nf_hist[cur].nf[i];
 			nf_ext_vals[n] = sc->nf_hist[cur].nf_ext[i];
-			if (++cur >= ATHN_NF_CAL_HIST_MAX)
-				cur = 0;
+			if (--cur < 0)
+				cur = ATHN_NF_CAL_HIST_MAX - 1;
 		}
 		sc->nf_priv[i] = athn_cap_noisefloor(sc,
 		    athn_nf_hist_mid(nf_vals, sc->nf_hist_nvalid));
 		sc->nf_ext_priv[i] = athn_cap_noisefloor(sc,
 		    athn_nf_hist_mid(nf_ext_vals, sc->nf_hist_nvalid));
 	}
-#endif
 }
 
 void
 athn_start_noisefloor_calib(struct athn_softc *sc, int reset_history)
 {
-	printf("%s unimplemented...\n", __func__);
-#if 0
-	extern int ticks;
-
 	if (reset_history)
 		sc->nf_hist_nvalid = 0;
 
@@ -1538,7 +1528,6 @@ athn_start_noisefloor_calib(struct athn_softc *sc, int reset_history)
 	sc->nf_calib_ticks = ticks;
 
 	sc->ops.noisefloor_calib(sc);
-#endif
 }
 
 void
@@ -1611,6 +1600,67 @@ athn_calib_to(void *arg)
 #endif
 }
 
+/*
+ * One step of periodic calibration, run every ATHN_CALIB_INTERVAL while
+ * associated. This is the work of athn_calib_to() without the timer, so a
+ * bus whose register access sleeps (USB) can run it from a task.
+ */
+void
+athn_periodic_calib(struct athn_softc *sc)
+{
+	struct athn_ops *ops = &sc->ops;
+
+	ATHN_LOCK_ASSERT(sc);
+
+	/* PA calibration every 4 minutes. */
+	if (AR_SREV_9285_11_OR_LATER(sc) &&
+	    !AR_SREV_9380_10_OR_LATER(sc) &&
+	    ticks - (sc->pa_calib_ticks + ATHN_PA_CALIB_INTERVAL) >= 0) {
+		sc->pa_calib_ticks = ticks;
+		if (AR_SREV_9271(sc))
+			ar9271_pa_calib(sc);
+		else
+			ar9285_pa_calib(sc);
+	}
+
+	/*
+	 * When a noise floor calibration has finished, add its result to the
+	 * history and load the filtered value into the baseband.
+	 */
+	if (sc->nf_calib_pending && ops->get_noisefloor(sc)) {
+		if (sc->nf_hist_nvalid < ATHN_NF_CAL_HIST_MAX)
+			sc->nf_hist_nvalid++;
+		athn_filter_noisefloor(sc);
+		ops->apply_noisefloor(sc);
+		sc->nf_calib_pending = 0;
+	}
+	/* Start a new noise floor calibration every 30 seconds. */
+	if (ticks - (sc->nf_calib_ticks + ATHN_NF_CALIB_INTERVAL) >= 0)
+		athn_start_noisefloor_calib(sc, 0);
+
+	/* Temperature compensation every 30 seconds, on OLPC chips only. */
+	if ((sc->flags & ATHN_FLAG_OLPC) &&
+	    ticks - (sc->olpc_ticks + 30 * hz) >= 0) {
+		sc->olpc_ticks = ticks;
+		ops->olpc_temp_compensation(sc);
+	}
+
+	/*
+	 * ADC and IQ calibration. A run takes several steps, one per call.
+	 * A new run starts every 30 seconds.
+	 */
+	if (sc->cur_calib_mask != 0) {
+		ops->next_calib(sc);
+		sc->iqcal_ticks = ticks;
+	} else if (sc->sup_calib_mask != 0 &&
+	    ticks - (sc->iqcal_ticks + ATHN_IQ_CALIB_INTERVAL) >= 0) {
+		memset(&sc->calib, 0, sizeof(sc->calib));
+		sc->cur_calib_mask = sc->sup_calib_mask;
+		ops->do_calib(sc);
+		sc->iqcal_ticks = ticks;
+	}
+}
+
 int
 athn_init_calib(struct athn_softc *sc, struct ieee80211_channel *c,
     struct ieee80211_channel *extc)
@@ -1675,8 +1725,6 @@ athn_ani_get_rssi(struct athn_softc *sc)
 void
 athn_ani_ofdm_err_trigger(struct athn_softc *sc)
 {
-	printf("%s unimplemented...\n", __func__);
-#if 0
 	struct athn_ani *ani = &sc->ani;
 	struct athn_ops *ops = &sc->ops;
 	int32_t rssi;
@@ -1732,7 +1780,7 @@ athn_ani_ofdm_err_trigger(struct athn_softc *sc)
 			ani->firstep_level++;
 			ops->set_firstep_level(sc, ani->firstep_level);
 		}
-	} else if (IEEE80211_IS_CHAN_2GHZ(sc->sc_ic.ic_bss->ni_chan)) {
+	} else if (IEEE80211_IS_CHAN_2GHZ(sc->sc_ic.ic_curchan)) {
 		/*
 		 * Beacon RSSI is low, if in b/g mode, turn off OFDM weak
 		 * signal detection and zero first step level to maximize
@@ -1747,14 +1795,11 @@ athn_ani_ofdm_err_trigger(struct athn_softc *sc)
 			ops->set_firstep_level(sc, 0);
 		}
 	}
-#endif
 }
 
 void
 athn_ani_cck_err_trigger(struct athn_softc *sc)
 {
-	printf("%s unimplemented...\n", __func__);
-#if 0
 	struct athn_ani *ani = &sc->ani;
 	struct athn_ops *ops = &sc->ops;
 	int32_t rssi;
@@ -1785,7 +1830,7 @@ athn_ani_cck_err_trigger(struct athn_softc *sc)
 			ani->firstep_level++;
 			ops->set_firstep_level(sc, ani->firstep_level);
 		}
-	} else if (IEEE80211_IS_CHAN_2GHZ(sc->sc_ic.ic_bss->ni_chan)) {
+	} else if (IEEE80211_IS_CHAN_2GHZ(sc->sc_ic.ic_curchan)) {
 		/*
 		 * Beacon RSSI is low, zero first step level to maximize
 		 * CCK sensitivity.
@@ -1795,14 +1840,11 @@ athn_ani_cck_err_trigger(struct athn_softc *sc)
 			ops->set_firstep_level(sc, 0);
 		}
 	}
-#endif
 }
 
 void
 athn_ani_lower_immunity(struct athn_softc *sc)
 {
-	printf("%s unimplemented...\n", __func__);
-#if 0
 	struct athn_ani *ani = &sc->ani;
 	struct athn_ops *ops = &sc->ops;
 	int32_t rssi;
@@ -1856,7 +1898,6 @@ athn_ani_lower_immunity(struct athn_softc *sc)
 		ani->noise_immunity_level--;
 		ops->set_noise_immunity_level(sc, ani->noise_immunity_level);
 	}
-#endif
 }
 
 void
@@ -1878,8 +1919,6 @@ athn_ani_restart(struct athn_softc *sc)
 void
 athn_ani_monitor(struct athn_softc *sc)
 {
-	printf("%s unimplemented...\n", __func__);
-#if 0
 	struct athn_ani *ani = &sc->ani;
 	uint32_t cyccnt, txfcnt, rxfcnt, phy1, phy2;
 	int32_t cycdelta, txfdelta, rxfdelta;
@@ -1948,7 +1987,6 @@ athn_ani_monitor(struct athn_softc *sc)
 			athn_ani_restart(sc);
 		}
 	}
-#endif
 }
 
 uint8_t
