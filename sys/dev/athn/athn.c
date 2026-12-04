@@ -109,6 +109,7 @@ void		athn_filter_noisefloor(struct athn_softc *);
 void		athn_start_noisefloor_calib(struct athn_softc *, int);
 void		athn_calib_to(void *);
 void		athn_periodic_calib(struct athn_softc *);
+void		athn_update_noise(struct athn_softc *);
 int		athn_init_calib(struct athn_softc *,
 		    struct ieee80211_channel *, struct ieee80211_channel *);
 uint8_t		athn_chan2fbin(struct ieee80211_channel *);
@@ -369,6 +370,7 @@ athn_attach(struct athn_softc *sc)
 
 	callout_init(&sc->scan_to, 0);
 	callout_init(&sc->calib_to, 0);
+	sc->noise = ATHN_DEFAULT_NOISE_FLOOR;
 
 	mbufq_init(&sc->sc_snd, ifqmaxlen);
 
@@ -1521,8 +1523,11 @@ athn_filter_noisefloor(struct athn_softc *sc)
 void
 athn_start_noisefloor_calib(struct athn_softc *sc, int reset_history)
 {
-	if (reset_history)
+	if (reset_history) {
 		sc->nf_hist_nvalid = 0;
+		/* No result yet for this channel, report the default. */
+		sc->noise = ATHN_DEFAULT_NOISE_FLOOR;
+	}
 
 	sc->nf_calib_pending = 1;
 	sc->nf_calib_ticks = ticks;
@@ -1632,6 +1637,7 @@ athn_periodic_calib(struct athn_softc *sc)
 			sc->nf_hist_nvalid++;
 		athn_filter_noisefloor(sc);
 		ops->apply_noisefloor(sc);
+		athn_update_noise(sc);
 		sc->nf_calib_pending = 0;
 	}
 	/* Start a new noise floor calibration every 30 seconds. */
@@ -1658,6 +1664,32 @@ athn_periodic_calib(struct athn_softc *sc)
 		sc->cur_calib_mask = sc->sup_calib_mask;
 		ops->do_calib(sc);
 		sc->iqcal_ticks = ticks;
+	}
+}
+
+/*
+ * Work out the noise floor to report with received frames from the filtered
+ * calibration result, as Linux ath9k_hw_getchan_noise(). The report only
+ * rises above the default when the measured noise floor is more than
+ * ATHN_NF_CAL_NOISE_THRESH dB above the nominal value for the chip.
+ */
+void
+athn_update_noise(struct athn_softc *sc)
+{
+	int16_t nf, nom;
+	int delta;
+
+	nf = sc->nf_priv[0];
+	if (IEEE80211_IS_CHAN_2GHZ(sc->sc_ic.ic_curchan))
+		nom = sc->cca_nom_2g;
+	else
+		nom = sc->cca_nom_5g;
+
+	sc->noise = ATHN_DEFAULT_NOISE_FLOOR;
+	if (nf != 0 && nom != 0) {
+		delta = nf - ATHN_NF_CAL_NOISE_THRESH - nom;
+		if (delta > 0)
+			sc->noise += delta;
 	}
 }
 

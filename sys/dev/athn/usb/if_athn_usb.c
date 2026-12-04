@@ -342,8 +342,8 @@ static const struct usb_config athn_config_common[ATHN_N_TRANSFERS] = {
 			.pipe_bof = 1
 		},
 		.callback = athn_usb_data_tx_callback,
-		/* Large enough for one full-size data frame with headers. */
-		.bufsize = ATHN_USB_TXBUFSZ,
+		/* Several frames are copied into one transfer. */
+		.bufsize = ATHN_USB_TX_AGGR_SZ,
 		.interval = USB_DEFAULT_INTERVAL,
 	},
 	[ATHN_RX_DATA] = {
@@ -442,7 +442,7 @@ tr_setup:
 			usbd_xfer_max_len(xfer));
 		usbd_transfer_submit(xfer);
 
-		// TODO for Farhan: Get rssi and nf
+		/* RSSI and noise floor are attached in athn_usb_rx_frame(). */
 
 		while ((m=mbufq_dequeue(&ml)) != NULL) {
 			ATHN_UNLOCK(sc);
@@ -483,50 +483,56 @@ tr_setup:
 void
 athn_usb_data_tx_callback(struct usb_xfer *xfer, usb_error_t error)
 {
-	int actlen;
 	struct athn_usb_softc *usc = usbd_xfer_softc(xfer);
 	struct athn_usb_tx_data *data;
-
-	usbd_xfer_status(xfer, &actlen, NULL, NULL, NULL);
+	struct usb_page_cache *pc;
+	int off, start, nframes;
 
 	switch(USB_GET_STATE(xfer)) {
 	case USB_ST_TRANSFERRED:
-		data = STAILQ_FIRST(&usc->usc_tx_active);
-		if (data == NULL)
-			goto tr_setup;
-		STAILQ_REMOVE_HEAD(&usc->usc_tx_active, next);
-		athn_usb_tx_done(usc, data, 0);
-		/* A buffer is free again, so queue any frames that waited. */
+		/* Every frame in the transfer has been sent. */
+		while ((data = STAILQ_FIRST(&usc->usc_tx_active)) != NULL) {
+			STAILQ_REMOVE_HEAD(&usc->usc_tx_active, next);
+			athn_usb_tx_done(usc, data, 0);
+		}
+		/* Buffers are free again, so queue any frames that waited. */
 		if (mbufq_first(&usc->sc_sc.sc_snd) != NULL)
 			athn_usb_start(&usc->sc_sc);
 		/* FALLTHROUGH */
 	case USB_ST_SETUP:
 tr_setup:
-		data = STAILQ_FIRST(&usc->usc_tx_pending);
-		if (data == NULL) {
-			printf("usc_tx_pending is NULL at %d\n", __LINE__);
-			break;
-		}
-		STAILQ_REMOVE_HEAD(&usc->usc_tx_pending, next);
-		STAILQ_INSERT_TAIL(&usc->usc_tx_active, data, next);
 		/*
-		if (wassent == 0) {
-			printf("--- BEFORE XFER --\n");
-			printf("Length: %d\n", data->buflen);
-			print_hex(data->buf, data->buflen);
-			printf("--- AFTER  XFER --\n");
-			wassent++;
+		 * Copy as many queued frames as fit into one transfer, as Linux
+		 * __hif_usb_tx() does. Each frame already starts with its own
+		 * stream header. A frame that follows another starts on a
+		 * 4-byte boundary and the gap is zero filled.
+		 */
+		pc = usbd_xfer_get_frame(xfer, 0);
+		off = 0;
+		nframes = 0;
+		while (nframes < ATHN_USB_TX_AGGR_NUM &&
+		    (data = STAILQ_FIRST(&usc->usc_tx_pending)) != NULL) {
+			start = roundup2(off, 4);
+			if (start + data->buflen > ATHN_USB_TX_AGGR_SZ)
+				break;
+			if (start > off)
+				usbd_frame_zero(pc, off, start - off);
+			usbd_copy_in(pc, start, data->buf, data->buflen);
+			off = start + data->buflen;
+			nframes++;
+			STAILQ_REMOVE_HEAD(&usc->usc_tx_pending, next);
+			STAILQ_INSERT_TAIL(&usc->usc_tx_active, data, next);
 		}
-		*/
-		usbd_xfer_set_frame_data(xfer, 0, data->buf, data->buflen);
+		if (nframes == 0)
+			break;
+		usbd_xfer_set_frame_len(xfer, 0, off);
 		usbd_transfer_submit(xfer);
 		break;
 	default: /* Error */
 		device_printf(usc->sc_sc.sc_dev, "Tx transfer failed: %s\n",
 		    usbd_errstr(error));
-		/* Drop the frame and return its buffer to the free list. */
-		data = STAILQ_FIRST(&usc->usc_tx_active);
-		if (data != NULL) {
+		/* Drop every frame in the transfer and free their buffers. */
+		while ((data = STAILQ_FIRST(&usc->usc_tx_active)) != NULL) {
 			STAILQ_REMOVE_HEAD(&usc->usc_tx_active, next);
 			athn_usb_tx_done(usc, data, 1);
 		}
@@ -1168,7 +1174,7 @@ athn_usb_raw_xmit(struct ieee80211_node *ni, struct mbuf *m, const struct ieee80
 	struct athn_usb_tx_data *bf;
 	int error = 0;
 
-	printf("raw xmit\n");
+//	printf("raw xmit\n");
 
 	ATHN_LOCK(sc);
 	// XXX printf("The is-running step should be here\n");
@@ -3379,11 +3385,19 @@ athn_usb_rx_frame(struct athn_usb_softc *usc, struct mbuf *m, struct mbufq *ml)
 	/* Trim 802.11 FCS after radiotap. */
 	m_adj(m, -IEEE80211_CRC_LEN);
 
-	/* Send the frame to the 802.11 layer. */
+	/*
+	 * Send the frame to the 802.11 layer with its signal values, as Linux
+	 * ath9k_cmn_process_rssi(). rs_rssi is in dB above the noise floor.
+	 * The Rx status has no noise field, so the noise floor comes from
+	 * calibration (athn_update_noise()). Only the last subframe of an
+	 * A-MPDU has a valid RSSI. The others get ATHN_RSSI_BAD, the value the
+	 * chip itself uses when it has no measurement. net80211 leaves values
+	 * below -20 out of its RSSI average.
+	 */
 	memset(&rxi, 0, sizeof(rxi));
 	rxi.r_flags = IEEE80211_R_NF | IEEE80211_R_RSSI;
-	rxi.c_nf = AR_USB_DEFAULT_NF; // XXX Apparently Linux might do this correctly
-	rxi.c_rssi = rs->rs_rssi;
+	rxi.c_nf = usc->sc_sc.noise;
+	rxi.c_rssi = rs->rs_moreaggr ? ATHN_RSSI_BAD : rs->rs_rssi;
 
 //	rxi.rxi_rssi = rs->rs_rssi + AR_USB_DEFAULT_NF;
 //	rxi.rxi_tstamp = betoh64(rs->rs_tstamp);
@@ -3642,14 +3656,14 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 		if (k == NULL)
 			return (ENOBUFS);
 		if (k->wk_flags & IEEE80211_KEY_SWCRYPT) {
-			printf("DEBUG: We are doing software encryption\n");
+//			printf("DEBUG: We are doing software encryption\n");
 			k = NULL;	/* encrypted in software, no hardware key */
 		}
 		/* in case packet header moved, reset pointer */
 		wh = mtod(m, struct ieee80211_frame *);
 	}
 	if (IEEE80211_QOS_HAS_SEQ(wh)) {
-		printf("Has QOS\n");
+//		printf("Has QOS\n");
 		qos = ((const struct ieee80211_qosframe *)wh)->i_qos[0];
 		tid = qos & IEEE80211_QOS_TID;
 		qid = TID_TO_WME_AC(tid);
@@ -3691,7 +3705,7 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 	htc = (struct ar_htc_frame_hdr *)&hdr[1];
 	memset(htc, 0, sizeof(*htc));
 	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA) {
-		printf("Enters condition 1\n");
+//		printf("Enters condition 1\n");
 		htc->endpoint_id = usc->ep_data[qid];
 
 		txf = (struct ar_tx_frame *)&htc[1];
@@ -3701,22 +3715,22 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 		txf->vif_idx = 0;
 		txf->tid = tid;
 		if (m->m_pkthdr.len + IEEE80211_CRC_LEN > vap->iv_rtsthreshold) {
-			printf("Enters condition 2\n");
+//			printf("Enters condition 2\n");
 			txf->flags |= htobe32(AR_HTC_TX_RTSCTS);
 		}
 		else if (ic->ic_flags & IEEE80211_F_USEPROT) {
 			if (ic->ic_protmode == IEEE80211_PROT_CTSONLY) {
-				printf("Enters condition 3\n");
+//				printf("Enters condition 3\n");
 				txf->flags |= htobe32(AR_HTC_TX_CTSONLY);
 			}
 			else if (ic->ic_protmode == IEEE80211_PROT_RTSCTS) {
-				printf("Enters condition 4\n");
+//				printf("Enters condition 4\n");
 				txf->flags |= htobe32(AR_HTC_TX_RTSCTS);
 			}
 		}
 
 		if (k != NULL) {
-			printf("Condition %d UNCOMMENT ME!!!! \n", __LINE__);
+//			printf("Condition %d UNCOMMENT ME!!!! \n", __LINE__);
 #if 0
 			/* Map 802.11 cipher to hardware encryption type. */
 			if (k->k_cipher == IEEE80211_CIPHER_AES_CCM) {
@@ -3730,7 +3744,7 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 			txf->key_idx = (uintptr_t)k->k_priv;
 #endif
 		} else {
-			printf("Condition %d\n", __LINE__);
+//			printf("Condition %d\n", __LINE__);
 			txf->key_idx = 0xff;
 		}
 
@@ -3741,7 +3755,7 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 		htc->endpoint_id = usc->ep_mgmt;
 
 		if (wassent == 0) {
-			printf("usc->ep_mgmt: %x\n", usc->ep_mgmt);
+//			printf("usc->ep_mgmt: %x\n", usc->ep_mgmt);
 		}
 
 		txm = (struct ar_tx_mgmt *)&htc[1];
@@ -3784,7 +3798,7 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 	data->m = m;
 	data->ni = ni;
 
-	printf("Before Tx Transfer\n");
+//	printf("Before Tx Transfer\n");
 	STAILQ_INSERT_TAIL(&usc->usc_tx_pending, data, next);
 	usbd_transfer_start(usc->usc_xfer[ATHN_TX_DATA]);
 
@@ -3827,18 +3841,18 @@ athn_usb_start(struct athn_softc *sc)
 		if (bf == NULL) {
 			// Failed to start buffer, prepending
 			mbufq_prepend(&sc->sc_snd, m);
-			printf("unable to get buffer, breaking in athn_usb_start\n");
-			printf("tx_inactive count before loop:\n");
+//			printf("unable to get buffer, breaking in athn_usb_start\n");
+//			printf("tx_inactive count before loop:\n");
 			int cnt = 0;
 			struct athn_usb_tx_data *iter;
 			STAILQ_FOREACH(iter, &usc->usc_tx_inactive, next) cnt++;
-			printf("Inactive: %d\n", cnt);
+//			printf("Inactive: %d\n", cnt);
 			cnt = 0;
 			STAILQ_FOREACH(iter, &usc->usc_tx_active, next) cnt++;
-			printf("Active: %d\n", cnt);
+//			printf("Active: %d\n", cnt);
 			cnt = 0;
 			STAILQ_FOREACH(iter, &usc->usc_tx_pending, next) cnt++;
-			printf("Pending: %d\n", cnt);
+//			printf("Pending: %d\n", cnt);
 			break;
 		}
 

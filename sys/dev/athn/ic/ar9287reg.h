@@ -21,6 +21,7 @@
 
 #define AR9287_PHY_CCA_MIN_GOOD_VAL_2GHZ	(-127)
 #define AR9287_PHY_CCA_MAX_GOOD_VAL_2GHZ	(-97)
+#define AR9287_PHY_CCA_NOM_VAL_2GHZ		(-112)
 
 /*
  * Analog registers.

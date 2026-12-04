@@ -150,11 +150,13 @@ ar9285_attach(struct athn_softc *sc)
 	if (AR_SREV_9271(sc)) {
 		sc->cca_min_2g = AR9271_PHY_CCA_MIN_GOOD_VAL_2GHZ;
 		sc->cca_max_2g = AR9271_PHY_CCA_MAX_GOOD_VAL_2GHZ;
+		sc->cca_nom_2g = AR9271_PHY_CCA_NOM_VAL_2GHZ;
 	} else
 //#endif
 	{
 		sc->cca_min_2g = AR9285_PHY_CCA_MIN_GOOD_VAL_2GHZ;
 		sc->cca_max_2g = AR9285_PHY_CCA_MAX_GOOD_VAL_2GHZ;
+		sc->cca_nom_2g = AR9285_PHY_CCA_NOM_VAL_2GHZ;
 	}
 //#if NATHN_USB > 0
 	if (AR_SREV_9271(sc)) {

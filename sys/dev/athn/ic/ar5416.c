@@ -126,6 +126,8 @@ ar5416_attach(struct athn_softc *sc)
 	sc->cca_max_2g = AR5416_PHY_CCA_MAX_GOOD_VAL_2GHZ;
 	sc->cca_min_5g = AR5416_PHY_CCA_MIN_GOOD_VAL_5GHZ;
 	sc->cca_max_5g = AR5416_PHY_CCA_MAX_GOOD_VAL_5GHZ;
+	sc->cca_nom_2g = AR5416_PHY_CCA_NOM_VAL_2GHZ;
+	sc->cca_nom_5g = AR5416_PHY_CCA_NOM_VAL_5GHZ;
 	if (AR_SREV_9160_10_OR_LATER(sc))
 		sc->ini = &ar9160_ini;
 	else

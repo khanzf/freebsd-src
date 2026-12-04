@@ -412,7 +412,19 @@ struct ar_rx_status {
  * Driver definitions.
  */
 #define ATHN_USB_RX_LIST_COUNT	1
-#define ATHN_USB_TX_LIST_COUNT	(8 + 1)		/* NB: +1 for beacons. */
+/*
+ * Tx aggregation, as Linux ath9k_htc: one USB transfer carries up to
+ * ATHN_USB_TX_AGGR_NUM frames in at most ATHN_USB_TX_AGGR_SZ bytes
+ * (Linux MAX_TX_BUF_SIZE). Linux allows 20 frames (MAX_TX_AGGR_NUM). 4 had
+ * the best average throughput when tested with 1, 4, 8 and 20 frames.
+ */
+#define ATHN_USB_TX_AGGR_NUM	4
+#define ATHN_USB_TX_AGGR_SZ	(32 * 1024)
+/*
+ * Enough frame buffers for one full transfer in flight and another one
+ * waiting. NB: +1 for beacons.
+ */
+#define ATHN_USB_TX_LIST_COUNT	(2 * ATHN_USB_TX_AGGR_NUM + 1)
 
 #define ATHN_USB_HOST_CMD_RING_COUNT	32
 
