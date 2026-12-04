@@ -243,6 +243,9 @@ static void	athn_usb_reboot(struct athn_usb_softc *);
 int		athn_reset_power_on(struct athn_softc *sc);
 void		athn_stop_tx_dma(struct athn_softc *sc, int qid);
 void		athn_usb_tx_freebuf(struct athn_usb_softc *, struct athn_usb_tx_data *);
+void		athn_usb_tx_done(struct athn_usb_softc *, struct athn_usb_tx_data *,
+		    int);
+void		athn_usb_tx_flush(struct athn_usb_softc *);
 struct		athn_usb_tx_data *athn_usb_tx_getbuf(struct athn_usb_softc *);
 
 int wassent = 0;
@@ -487,7 +490,11 @@ athn_usb_data_tx_callback(struct usb_xfer *xfer, usb_error_t error)
 		if (data == NULL)
 			goto tr_setup;
 		STAILQ_REMOVE_HEAD(&usc->usc_tx_active, next);
-		STAILQ_INSERT_TAIL(&usc->usc_tx_inactive, data, next);
+		athn_usb_tx_done(usc, data, 0);
+		/* A buffer is free again, so queue any frames that waited. */
+		if (mbufq_first(&usc->sc_sc.sc_snd) != NULL)
+			athn_usb_start(&usc->sc_sc);
+		/* FALLTHROUGH */
 	case USB_ST_SETUP:
 tr_setup:
 		data = STAILQ_FIRST(&usc->usc_tx_pending);
@@ -516,10 +523,12 @@ tr_setup:
 		data = STAILQ_FIRST(&usc->usc_tx_active);
 		if (data != NULL) {
 			STAILQ_REMOVE_HEAD(&usc->usc_tx_active, next);
-			STAILQ_INSERT_TAIL(&usc->usc_tx_inactive, data, next);
+			athn_usb_tx_done(usc, data, 1);
 		}
 		/* Keep sending queued frames unless the transfer was stopped. */
 		if (error != USB_ERR_CANCELLED) {
+			if (mbufq_first(&usc->sc_sc.sc_snd) != NULL)
+				athn_usb_start(&usc->sc_sc);
 			usbd_xfer_set_stall(xfer);
 			goto tr_setup;
 		}
@@ -1078,6 +1087,55 @@ athn_usb_tx_freebuf(struct athn_usb_softc *usc, struct athn_usb_tx_data *bf)
 	STAILQ_INSERT_TAIL(&usc->usc_tx_inactive, bf, next);
 }
 
+/*
+ * Hand a frame back to net80211 once its USB transfer is done, and return
+ * its buffer to the free list. A status of 0 means the frame was sent.
+ */
+void
+athn_usb_tx_done(struct athn_usb_softc *usc, struct athn_usb_tx_data *data,
+    int status)
+{
+	ATHN_LOCK_ASSERT(&usc->sc_sc);
+
+	if (data->m != NULL) {
+		/* Frees the mbuf and releases the node reference. */
+		ieee80211_tx_complete(data->ni, data->m, status);
+		data->m = NULL;
+		data->ni = NULL;
+	}
+	STAILQ_INSERT_TAIL(&usc->usc_tx_inactive, data, next);
+}
+
+/*
+ * Drop every frame that is queued but not sent. Called when the device
+ * stops, after the Tx transfer has been drained.
+ */
+void
+athn_usb_tx_flush(struct athn_usb_softc *usc)
+{
+	struct athn_softc *sc = &usc->sc_sc;
+	struct athn_usb_tx_data *data;
+	struct ieee80211_node *ni;
+	struct mbuf *m;
+
+	ATHN_LOCK_ASSERT(sc);
+
+	while ((data = STAILQ_FIRST(&usc->usc_tx_pending)) != NULL) {
+		STAILQ_REMOVE_HEAD(&usc->usc_tx_pending, next);
+		athn_usb_tx_done(usc, data, 1);
+	}
+	while ((data = STAILQ_FIRST(&usc->usc_tx_active)) != NULL) {
+		STAILQ_REMOVE_HEAD(&usc->usc_tx_active, next);
+		athn_usb_tx_done(usc, data, 1);
+	}
+	/* Frames still waiting for a buffer each hold a node reference. */
+	while ((m = mbufq_dequeue(&sc->sc_snd)) != NULL) {
+		ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
+		ieee80211_free_node(ni);
+		m_freem(m);
+	}
+}
+
 struct athn_usb_tx_data *
 athn_usb_tx_getbuf(struct athn_usb_softc *usc)
 {
@@ -1131,7 +1189,8 @@ error:
 	if (bf)
 		athn_usb_tx_freebuf(usc, bf);
 	ATHN_UNLOCK(sc);
-	m_free(m);
+	/* net80211 releases the node reference when this fails. */
+	m_freem(m);
 	return error;
 }
 
@@ -3645,6 +3704,10 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 //	xferlen = frm - data->buf;
 	data->buflen = frm - data->buf;
 
+	/* Keep the frame until its USB transfer completes. */
+	data->m = m;
+	data->ni = ni;
+
 	printf("Before Tx Transfer\n");
 	STAILQ_INSERT_TAIL(&usc->usc_tx_pending, data, next);
 	usbd_transfer_start(usc->usc_xfer[ATHN_TX_DATA]);
@@ -3707,9 +3770,9 @@ athn_usb_start(struct athn_softc *sc)
 
 		if (athn_usb_tx(usc, ni, m, bf, NULL) != 0) {
 			athn_usb_tx_freebuf(usc, bf);
-//			ieeee80211_free_node(ni);
-			m_freem(m);
-			break;
+			/* Frees the mbuf and releases the node reference. */
+			ieee80211_tx_complete(ni, m, 1);
+			continue;
 		}
 	}
 
@@ -4120,6 +4183,9 @@ athn_usb_stop(struct athn_softc *sc)
 
 	/* Drain remaining interrupts */
 	usbd_transfer_drain(usc->usc_xfer[ATHN_TX_DATA]);
+	ATHN_LOCK(sc);
+	athn_usb_tx_flush(usc);
+	ATHN_UNLOCK(sc);
 	usbd_transfer_drain(usc->usc_xfer[ATHN_RX_DATA]);
 	usbd_transfer_drain(usc->usc_xfer[ATHN_TX_INTR]);
 	usbd_transfer_drain(usc->usc_xfer[ATHN_RX_INTR]);
