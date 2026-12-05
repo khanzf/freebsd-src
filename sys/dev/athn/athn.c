@@ -157,12 +157,18 @@ static void athn_parent(struct ieee80211com *);
 int		athn_init(struct athn_softc *);
 void		athn_stop(struct athn_softc *);
 void		athn_init_tx_queues(struct athn_softc *);
-int32_t		athn_ani_get_rssi(struct athn_softc *);
+void		athn_ani_set_ofdm_level(struct athn_softc *, int, int);
+void		athn_ani_set_cck_level(struct athn_softc *, int, int);
 void		athn_ani_ofdm_err_trigger(struct athn_softc *);
 void		athn_ani_cck_err_trigger(struct athn_softc *);
 void		athn_ani_lower_immunity(struct athn_softc *);
 void		athn_ani_restart(struct athn_softc *);
+int		athn_ani_read_counters(struct athn_softc *);
+void		athn_ani_init(struct athn_softc *);
+void		athn_ani_reset(struct athn_softc *, int);
 void		athn_ani_monitor(struct athn_softc *);
+void		athn_ani_beacon_rssi(struct athn_softc *,
+		    const struct ieee80211_frame *, int);
 
 /* Extern functions. */
 int		ar5416_attach(struct athn_softc *);
@@ -212,8 +218,9 @@ athn_config_ht(struct athn_softc *sc)
 	ic->ic_htextcaps = 0;
 //	ic->ic_htxcaps = 0;
 	/*
-	 * Enable HT (802.11n) in net80211, with 20 MHz channels only. The
-	 * capabilities below follow the Linux ath9k_htc driver.
+	 * Enable HT in net80211 with 20 MHz channels only.
+	 * Capabilities copy Linux ath9k_cmn_setup_ht_cap() in
+	 * drivers/net/wireless/ath/ath9k/common-init.c.
 	 */
 	ic->ic_htcaps |= IEEE80211_HTC_HT;
 	if (AR_SREV_9271(sc) || AR_SREV_9287_10_OR_LATER(sc))
@@ -601,15 +608,15 @@ athn_rx_start(struct athn_softc *sc)
 	AR_WRITE(sc, AR_PHY_ERR_MASK_1, AR_PHY_ERR_OFDM_TIMING);
 	AR_WRITE(sc, AR_PHY_ERR_MASK_2, AR_PHY_ERR_CCK_TIMING);
 
-	/* XXX ANI. */
-	AR_WRITE(sc, AR_PHY_ERR_1, 0);
-	AR_WRITE(sc, AR_PHY_ERR_2, 0);
+	/*
+	 * Reset ANI is from Linux's ath9k_hw_startpcureceive() in
+	 * drivers/net/wireless/ath/ath9k/mac.c.
+	 */
+	athn_ani_reset(sc, (ic->ic_flags & IEEE80211_F_SCAN) != 0);
 
 	/*
-	 * Keep HW crypto enabled, as Linux does. OpenBSD disables it here and
-	 * enables it again in athn_set_key(). Every full reset, such as the
-	 * ones a scan does, then turned it off while the keys stayed in the
-	 * key cache. Frames without a key cache entry are not changed.
+	 * Keep HW crypto enabled to copy Linux behavior.
+	 * OpenBSD disables it here and enables it again in athn_set_key().
 	 */
 	AR_CLRBITS(sc, AR_DIAG_SW, AR_DIAG_ENCRYPT_DIS | AR_DIAG_DECRYPT_DIS);
 
@@ -1566,11 +1573,6 @@ athn_calib_to(void *arg)
 		ops->olpc_temp_compensation(sc);
 	}
 
-#ifdef notyet
-	/* XXX ANI. */
-	athn_ani_monitor(sc);
-#endif
-
 	/* Do periodic (every 30 seconds) ADC/IQ calibration. */
 	if (sc->cur_calib_mask != 0) {
 		ops->next_calib(sc);
@@ -1657,10 +1659,9 @@ athn_periodic_calib(struct athn_softc *sc)
 }
 
 /*
- * Work out the noise floor to report with received frames from the filtered
- * calibration result, as Linux ath9k_hw_getchan_noise(). The report only
- * rises above the default when the measured noise floor is more than
- * ATHN_NF_CAL_NOISE_THRESH dB above the nominal value for the chip.
+ * Copy how Linux does noise floor filtering/calibration.
+ * Copy from Linux's ath9k_hw_getchan_noise() in
+ * drivers/net/wireless/ath/ath9k/calib.c.
  */
 void
 athn_update_noise(struct athn_softc *sc)
@@ -1735,196 +1736,161 @@ athn_init_calib(struct athn_softc *sc, struct ieee80211_channel *c,
 }
 
 /*
- * Adaptive noise immunity.
+ * Adaptive noise immunity, copied straight from Linux
+ * drivers/net/wireless/ath/ath9k/ani.c.
  */
-int32_t
-athn_ani_get_rssi(struct athn_softc *sc)
+static const struct {
+	uint8_t	spur_immunity_level;	// how strong a signal must be before the chip starts trying to decode it
+	uint8_t	firstep_level;		// how far the signal must rise above the noise floor before the chip treats it as a packet
+	uint8_t	ofdm_weak_signal;	// whether OFDM weak signal detection is on or off
+} athn_ani_ofdm_levels[] = {
+	{ 0, 0, 1 },
+	{ 1, 1, 1 },
+	{ 2, 2, 1 },
+	{ 3, 2, 1 },
+	{ 4, 3, 1 },
+	{ 5, 4, 1 },
+	{ 6, 5, 1 },
+	{ 7, 6, 1 },
+	{ 7, 7, 1 },
+	{ 7, 8, 0 }
+};
+
+/* Firstep level of each CCK level. */
+static const uint8_t athn_ani_cck_firstep[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+
+#define ATHN_ANI_OFDM_MAX_LEVEL		(nitems(athn_ani_ofdm_levels) - 1)
+#define ATHN_ANI_CCK_MAX_LEVEL		(nitems(athn_ani_cck_firstep) - 1)
+#define ATHN_ANI_CCK_MAX_LEVEL_LOW_RSSI	(nitems(athn_ani_cck_firstep) - 3)
+
+#define ATHN_ANI_ENABLED(sc)	((sc)->ops.ani_cache_ini != NULL)
+
+/*
+ * Ported ath9k_hw_set_ofdm_nil() from Linux's
+ * drivers/net/wireless/ath/ath9k/ani.c.
+ */
+void
+athn_ani_set_ofdm_level(struct athn_softc *sc, int level, int scan)
 {
-	return (0);	/* XXX */
+	struct athn_ani *ani = &sc->ani;
+	struct athn_ops *ops = &sc->ops;
+	int spur, firstep, weak;
+
+	if (ani->ofdm_level != level)
+		DPRINTF(("ANI OFDM level %d -> %d, beacon RSSI %d\n",
+		    ani->ofdm_level, level, ani->avg_beacon_rssi));
+	if (!scan)
+		ani->ofdm_level = level;
+
+	spur = athn_ani_ofdm_levels[ani->ofdm_level].spur_immunity_level;
+	firstep = athn_ani_ofdm_levels[ani->ofdm_level].firstep_level;
+
+	if (ani->spur_immunity_level != spur) {
+		ops->set_spur_immunity_level(sc, spur);
+		ani->spur_immunity_level = spur;
+	}
+	if (ani->firstep_level != firstep &&
+	    firstep >= athn_ani_cck_firstep[ani->cck_level]) {
+		ops->set_firstep_level(sc, firstep);
+		ani->firstep_level = firstep;
+	}
+
+	weak = athn_ani_ofdm_levels[ani->ofdm_level].ofdm_weak_signal;
+	if (sc->sc_ic.ic_opmode == IEEE80211_M_STA &&
+	    ani->avg_beacon_rssi <= ATHN_ANI_RSSI_THR_HIGH)
+		weak = 1;
+	else if (ani->ofdm_level >= 8)
+		weak = 0;
+	if (ani->ofdm_weak_signal != weak) {
+		if (weak)
+			ops->enable_ofdm_weak_signal(sc);
+		else
+			ops->disable_ofdm_weak_signal(sc);
+		ani->ofdm_weak_signal = weak;
+	}
 }
 
+/*
+ * Also ported from Linux's ath9k_hw_set_cck_nil() in
+ * drivers/net/wireless/ath/ath9k/ani.c.
+ */
+void
+athn_ani_set_cck_level(struct athn_softc *sc, int level, int scan)
+{
+	struct athn_ani *ani = &sc->ani;
+	int firstep;
+
+	if (ani->cck_level != level)
+		DPRINTF(("ANI CCK level %d -> %d, beacon RSSI %d\n",
+		    ani->cck_level, level, ani->avg_beacon_rssi));
+	if (sc->sc_ic.ic_opmode == IEEE80211_M_STA &&
+	    ani->avg_beacon_rssi <= ATHN_ANI_RSSI_THR_LOW &&
+	    level > ATHN_ANI_CCK_MAX_LEVEL_LOW_RSSI)
+		level = ATHN_ANI_CCK_MAX_LEVEL_LOW_RSSI;
+	if (!scan)
+		ani->cck_level = level;
+
+	firstep = athn_ani_cck_firstep[ani->cck_level];
+	if (ani->firstep_level != firstep &&
+	    firstep >= athn_ani_ofdm_levels[ani->ofdm_level].firstep_level) {
+		sc->ops.set_firstep_level(sc, firstep);
+		ani->firstep_level = firstep;
+	}
+}
+
+/*
+ * Yet another Linux port, ath9k_hw_ani_ofdm_err_trigger() in
+ * drivers/net/wireless/ath/ath9k/ani.c.
+ */
 void
 athn_ani_ofdm_err_trigger(struct athn_softc *sc)
 {
 	struct athn_ani *ani = &sc->ani;
-	struct athn_ops *ops = &sc->ops;
-	int32_t rssi;
 
-	/* First, raise noise immunity level, up to max. */
-	if (ani->noise_immunity_level < 4) {
-		ani->noise_immunity_level++;
-		ops->set_noise_immunity_level(sc, ani->noise_immunity_level);
-		return;
-	}
-
-	/* Then, raise our spur immunity level, up to max. */
-	if (ani->spur_immunity_level < 7) {
-		ani->spur_immunity_level++;
-		ops->set_spur_immunity_level(sc, ani->spur_immunity_level);
-		return;
-	}
-
-#ifndef IEEE80211_STA_ONLY
-	if (sc->sc_ic.ic_opmode == IEEE80211_M_HOSTAP) {
-		if (ani->firstep_level < 2) {
-			ani->firstep_level++;
-			ops->set_firstep_level(sc, ani->firstep_level);
-		}
-		return;
-	}
-#endif
-	rssi = athn_ani_get_rssi(sc);
-	if (rssi > ATHN_ANI_RSSI_THR_HIGH) {
-		/*
-		 * Beacon RSSI is high, turn off OFDM weak signal detection
-		 * or raise first step level as last resort.
-		 */
-		if (ani->ofdm_weak_signal) {
-			ani->ofdm_weak_signal = 0;
-			ops->disable_ofdm_weak_signal(sc);
-			ani->spur_immunity_level = 0;
-			ops->set_spur_immunity_level(sc, 0);
-		} else if (ani->firstep_level < 2) {
-			ani->firstep_level++;
-			ops->set_firstep_level(sc, ani->firstep_level);
-		}
-	} else if (rssi > ATHN_ANI_RSSI_THR_LOW) {
-		/*
-		 * Beacon RSSI is in mid range, we need OFDM weak signal
-		 * detection but we can raise first step level.
-		 */
-		if (!ani->ofdm_weak_signal) {
-			ani->ofdm_weak_signal = 1;
-			ops->enable_ofdm_weak_signal(sc);
-		}
-		if (ani->firstep_level < 2) {
-			ani->firstep_level++;
-			ops->set_firstep_level(sc, ani->firstep_level);
-		}
-	} else if (IEEE80211_IS_CHAN_2GHZ(sc->sc_ic.ic_curchan)) {
-		/*
-		 * Beacon RSSI is low, if in b/g mode, turn off OFDM weak
-		 * signal detection and zero first step level to maximize
-		 * CCK sensitivity.
-		 */
-		if (ani->ofdm_weak_signal) {
-			ani->ofdm_weak_signal = 0;
-			ops->disable_ofdm_weak_signal(sc);
-		}
-		if (ani->firstep_level > 0) {
-			ani->firstep_level = 0;
-			ops->set_firstep_level(sc, 0);
-		}
-	}
+	if (ani->ofdm_level < ATHN_ANI_OFDM_MAX_LEVEL)
+		athn_ani_set_ofdm_level(sc, ani->ofdm_level + 1, 0);
 }
 
+/*
+ * As Linux ath9k_hw_ani_cck_err_trigger() in
+ * drivers/net/wireless/ath/ath9k/ani.c.
+ */
 void
 athn_ani_cck_err_trigger(struct athn_softc *sc)
 {
 	struct athn_ani *ani = &sc->ani;
-	struct athn_ops *ops = &sc->ops;
-	int32_t rssi;
 
-	/* Raise noise immunity level, up to max. */
-	if (ani->noise_immunity_level < 4) {
-		ani->noise_immunity_level++;
-		ops->set_noise_immunity_level(sc, ani->noise_immunity_level);
-		return;
-	}
-
-#ifndef IEEE80211_STA_ONLY
-	if (sc->sc_ic.ic_opmode == IEEE80211_M_HOSTAP) {
-		if (ani->firstep_level < 2) {
-			ani->firstep_level++;
-			ops->set_firstep_level(sc, ani->firstep_level);
-		}
-		return;
-	}
-#endif
-	rssi = athn_ani_get_rssi(sc);
-	if (rssi > ATHN_ANI_RSSI_THR_LOW) {
-		/*
-		 * Beacon RSSI is in mid or high range, raise first step
-		 * level.
-		 */
-		if (ani->firstep_level < 2) {
-			ani->firstep_level++;
-			ops->set_firstep_level(sc, ani->firstep_level);
-		}
-	} else if (IEEE80211_IS_CHAN_2GHZ(sc->sc_ic.ic_curchan)) {
-		/*
-		 * Beacon RSSI is low, zero first step level to maximize
-		 * CCK sensitivity.
-		 */
-		if (ani->firstep_level > 0) {
-			ani->firstep_level = 0;
-			ops->set_firstep_level(sc, 0);
-		}
-	}
+	if (ani->cck_level < ATHN_ANI_CCK_MAX_LEVEL)
+		athn_ani_set_cck_level(sc, ani->cck_level + 1, 0);
 }
 
+/*
+ * As Linux ath9k_hw_ani_lower_immunity() in
+ * drivers/net/wireless/ath/ath9k/ani.c.
+ */
 void
 athn_ani_lower_immunity(struct athn_softc *sc)
 {
 	struct athn_ani *ani = &sc->ani;
-	struct athn_ops *ops = &sc->ops;
-	int32_t rssi;
 
-#ifndef IEEE80211_STA_ONLY
-	if (sc->sc_ic.ic_opmode == IEEE80211_M_HOSTAP) {
-		if (ani->firstep_level > 0) {
-			ani->firstep_level--;
-			ops->set_firstep_level(sc, ani->firstep_level);
-		}
+	if (ani->ofdm_level > 0 && (ani->ofdms_turn || ani->cck_level == 0)) {
+		athn_ani_set_ofdm_level(sc, ani->ofdm_level - 1, 0);
 		return;
 	}
-#endif
-	rssi = athn_ani_get_rssi(sc);
-	if (rssi > ATHN_ANI_RSSI_THR_HIGH) {
-		/*
-		 * Beacon RSSI is high, leave OFDM weak signal detection
-		 * off or it may oscillate.
-		 */
-	} else if (rssi > ATHN_ANI_RSSI_THR_LOW) {
-		/*
-		 * Beacon RSSI is in mid range, turn on OFDM weak signal
-		 * detection or lower first step level.
-		 */
-		if (!ani->ofdm_weak_signal) {
-			ani->ofdm_weak_signal = 1;
-			ops->enable_ofdm_weak_signal(sc);
-			return;
-		}
-		if (ani->firstep_level > 0) {
-			ani->firstep_level--;
-			ops->set_firstep_level(sc, ani->firstep_level);
-			return;
-		}
-	} else {
-		/* Beacon RSSI is low, lower first step level. */
-		if (ani->firstep_level > 0) {
-			ani->firstep_level--;
-			ops->set_firstep_level(sc, ani->firstep_level);
-			return;
-		}
-	}
-	/*
-	 * Lower spur immunity level down to zero, or if all else fails,
-	 * lower noise immunity level down to zero.
-	 */
-	if (ani->spur_immunity_level > 0) {
-		ani->spur_immunity_level--;
-		ops->set_spur_immunity_level(sc, ani->spur_immunity_level);
-	} else if (ani->noise_immunity_level > 0) {
-		ani->noise_immunity_level--;
-		ops->set_noise_immunity_level(sc, ani->noise_immunity_level);
-	}
+	if (ani->cck_level > 0)
+		athn_ani_set_cck_level(sc, ani->cck_level - 1, 0);
 }
 
+/*
+ * From Linux ath9k_ani_restart() in
+ * drivers/net/wireless/ath/ath9k/ani.c.
+ */
 void
 athn_ani_restart(struct athn_softc *sc)
 {
 	struct athn_ani *ani = &sc->ani;
+
+	ani->listen_time = 0;
 
 	AR_WRITE(sc, AR_PHY_ERR_1, 0);
 	AR_WRITE(sc, AR_PHY_ERR_2, 0);
@@ -1932,82 +1898,169 @@ athn_ani_restart(struct athn_softc *sc)
 	AR_WRITE(sc, AR_PHY_ERR_MASK_2, AR_PHY_ERR_CCK_TIMING);
 	AR_WRITE_BARRIER(sc);
 
-	ani->listen_time = 0;
 	ani->ofdm_phy_err_count = 0;
 	ani->cck_phy_err_count = 0;
 }
 
+/*
+ * As Linux ath9k_hw_ani_read_counters() in
+ * drivers/net/wireless/ath/ath9k/ani.c, with ath_hw_cycle_counters_update()
+ * and ath_hw_get_listen_time() in drivers/net/wireless/ath/hw.c.
+ */
+int
+athn_ani_read_counters(struct athn_softc *sc)
+{
+	struct athn_ani *ani = &sc->ani;
+	uint32_t cycles, rx, tx;
+	int32_t listen_time;
+
+	/* Freeze the counters, read them, then clear them. */
+	AR_WRITE(sc, AR_MIBC, AR_MIBC_FMC);
+	AR_WRITE_BARRIER(sc);
+	cycles = AR_READ(sc, AR_CCCNT);
+	rx = AR_READ(sc, AR_RFCNT);
+	tx = AR_READ(sc, AR_TFCNT);
+	AR_WRITE(sc, AR_CCCNT, 0);
+	AR_WRITE(sc, AR_RFCNT, 0);
+	AR_WRITE(sc, AR_RCCNT, 0);
+	AR_WRITE(sc, AR_TFCNT, 0);
+	AR_WRITE(sc, AR_MIBC, 0);
+	AR_WRITE_BARRIER(sc);
+
+	listen_time = (cycles - rx - tx) / (athn_clock_rate(sc) * 1000);
+	if (listen_time <= 0) {
+		athn_ani_restart(sc);
+		return (0);
+	}
+	ani->listen_time += listen_time;
+
+	ani->ofdm_phy_err_count = AR_READ(sc, AR_PHY_ERR_1);
+	ani->cck_phy_err_count = AR_READ(sc, AR_PHY_ERR_2);
+	return (1);
+}
+
+/*
+ * Linux's ANI init code equivalent from ath9k_hw_ani_init() in
+ * drivers/net/wireless/ath/ath9k/ani.c.
+ */
+void
+athn_ani_init(struct athn_softc *sc)
+{
+	struct athn_ani *ani = &sc->ani;
+
+	memset(ani, 0, sizeof(*ani));
+	ani->spur_immunity_level = ATHN_ANI_SPUR_IMMUNE_LVL;
+	ani->firstep_level = ATHN_ANI_FIRSTEP_LVL;
+	ani->ofdms_turn = 1;
+	ani->ofdm_weak_signal = 1;
+	ani->cck_level = ATHN_ANI_CCK_DEF_LEVEL;
+	ani->ofdm_level = ATHN_ANI_OFDM_DEF_LEVEL;
+	ani->last_rssi = ATHN_RSSI_DUMMY_MARKER;
+}
+
+/*
+ * Emulating Linux's ath9k_ani_reset from drivers/net/wireless/ath/ath9k/ani.c
+ */
+void
+athn_ani_reset(struct athn_softc *sc, int scanning)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct athn_ani *ani = &sc->ani;
+	int ofdm, cck;
+
+	if (!ATHN_ANI_ENABLED(sc)) {
+		athn_ani_restart(sc);
+		return;
+	}
+	ofdm = MAX(ATHN_ANI_OFDM_DEF_LEVEL, ani->ofdm_level);
+	cck = MAX(ATHN_ANI_CCK_DEF_LEVEL, ani->cck_level);
+	if (scanning || (ic->ic_opmode != IEEE80211_M_STA &&
+	    ic->ic_opmode != IEEE80211_M_IBSS)) {
+		ofdm = ATHN_ANI_OFDM_DEF_LEVEL;
+		cck = ATHN_ANI_CCK_DEF_LEVEL;
+	}
+	athn_ani_set_ofdm_level(sc, ofdm, scanning);
+	athn_ani_set_cck_level(sc, cck, scanning);
+	athn_ani_restart(sc);
+}
+
+/*
+ * From Linux ath9k_hw_ani_monitor() in drivers/net/wireless/ath/ath9k/ani.c.
+ * and Linux ath9k_htc_ani_work() in drivers/net/wireless/ath/ath9k/htc_drv_main.c
+ * Called it every ATH_ANI_POLLINTERVAL (100 ms).
+ */
 void
 athn_ani_monitor(struct athn_softc *sc)
 {
 	struct athn_ani *ani = &sc->ani;
-	uint32_t cyccnt, txfcnt, rxfcnt, phy1, phy2;
-	int32_t cycdelta, txfdelta, rxfdelta;
-	int32_t listen_time;
+	uint32_t ofdm_rate, cck_rate;
 
-	txfcnt = AR_READ(sc, AR_TFCNT);	/* Tx frame count. */
-	rxfcnt = AR_READ(sc, AR_RFCNT);	/* Rx frame count. */
-	cyccnt = AR_READ(sc, AR_CCCNT);	/* Cycle count. */
-
-	if (ani->cyccnt != 0 && ani->cyccnt <= cyccnt) {
-		cycdelta = cyccnt - ani->cyccnt;
-		txfdelta = txfcnt - ani->txfcnt;
-		rxfdelta = rxfcnt - ani->rxfcnt;
-
-		listen_time = (cycdelta - txfdelta - rxfdelta) /
-		    (athn_clock_rate(sc) * 1000);
-	} else
-		listen_time = 0;
-
-	ani->cyccnt = cyccnt;
-	ani->txfcnt = txfcnt;
-	ani->rxfcnt = rxfcnt;
-
-	if (listen_time < 0) {
-		athn_ani_restart(sc);
+	if (!ATHN_ANI_ENABLED(sc))
 		return;
-	}
-	ani->listen_time += listen_time;
-
-	phy1 = AR_READ(sc, AR_PHY_ERR_1);
-	phy2 = AR_READ(sc, AR_PHY_ERR_2);
-
-	if (phy1 < ani->ofdm_phy_err_base) {
-		AR_WRITE(sc, AR_PHY_ERR_1, ani->ofdm_phy_err_base);
-		AR_WRITE(sc, AR_PHY_ERR_MASK_1, AR_PHY_ERR_OFDM_TIMING);
-	}
-	if (phy2 < ani->cck_phy_err_base) {
-		AR_WRITE(sc, AR_PHY_ERR_2, ani->cck_phy_err_base);
-		AR_WRITE(sc, AR_PHY_ERR_MASK_2, AR_PHY_ERR_CCK_TIMING);
-	}
-	if (phy1 < ani->ofdm_phy_err_base || phy2 < ani->cck_phy_err_base) {
-		AR_WRITE_BARRIER(sc);
+	if (!athn_ani_read_counters(sc))
 		return;
-	}
-	ani->ofdm_phy_err_count = phy1 - ani->ofdm_phy_err_base;
-	ani->cck_phy_err_count = phy2 - ani->cck_phy_err_base;
 
-	if (ani->listen_time > 5 * ATHN_ANI_PERIOD) {
-		/* Check to see if we need to lower immunity. */
-		if (ani->ofdm_phy_err_count <=
-		    ani->listen_time * ani->ofdm_trig_low / 1000 &&
-		    ani->cck_phy_err_count <=
-		    ani->listen_time * ani->cck_trig_low / 1000)
+	ofdm_rate = ani->ofdm_phy_err_count * 1000 / ani->listen_time;
+	cck_rate = ani->cck_phy_err_count * 1000 / ani->listen_time;
+
+	if (ani->listen_time > ATHN_ANI_PERIOD) {
+		if (cck_rate < ATHN_ANI_CCK_TRIG_LOW &&
+		    ofdm_rate < ATHN_ANI_OFDM_TRIG_LOW) {
 			athn_ani_lower_immunity(sc);
-		athn_ani_restart(sc);
-
-	} else if (ani->listen_time > ATHN_ANI_PERIOD) {
-		/* Check to see if we need to raise immunity. */
-		if (ani->ofdm_phy_err_count >
-		    ani->listen_time * ani->ofdm_trig_high / 1000) {
+			ani->ofdms_turn = !ani->ofdms_turn;
+		} else if (ofdm_rate > ATHN_ANI_OFDM_TRIG_HIGH) {
 			athn_ani_ofdm_err_trigger(sc);
-			athn_ani_restart(sc);
-		} else if (ani->cck_phy_err_count >
-		    ani->listen_time * ani->cck_trig_high / 1000) {
+			ani->ofdms_turn = 0;
+		} else if (cck_rate > ATHN_ANI_CCK_TRIG_HIGH) {
 			athn_ani_cck_err_trigger(sc);
-			athn_ani_restart(sc);
-		}
+			ani->ofdms_turn = 1;
+		} else
+			return;
+		athn_ani_restart(sc);
 	}
+}
+
+/*
+ * Average the RSSI of beacons from our BSS, which ANI uses to decide how
+ * far it may go, taken from Linux ath9k_cmn_process_rssi() in
+ * drivers/net/wireless/ath/ath9k/common.c.
+ */
+void
+athn_ani_beacon_rssi(struct athn_softc *sc, const struct ieee80211_frame *wh,
+    int rssi)
+{
+	static const uint8_t zero[IEEE80211_ADDR_LEN];
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct athn_ani *ani = &sc->ani;
+	int avg;
+
+	if ((wh->i_fc[0] & (IEEE80211_FC0_TYPE_MASK |
+	    IEEE80211_FC0_SUBTYPE_MASK)) !=
+	    (IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_BEACON))
+		return;
+	if (IEEE80211_ADDR_EQ(ani->bssid, zero) ||
+	    !IEEE80211_ADDR_EQ(wh->i_addr3, ani->bssid))
+		return;
+	if (ic->ic_opmode != IEEE80211_M_STA &&
+	    ic->ic_opmode != IEEE80211_M_IBSS)
+		return;
+
+	/* Linux ATH_RSSI_LPF() in drivers/net/wireless/ath/ath9k/common.h */
+	if (rssi >= -20) {
+		if (ani->last_rssi != ATHN_RSSI_DUMMY_MARKER)
+			ani->last_rssi = (ani->last_rssi *
+			    (ATHN_RSSI_LPF_LEN - 1) +
+			    rssi * ATHN_RSSI_EP_MULTIPLIER) / ATHN_RSSI_LPF_LEN;
+		else
+			ani->last_rssi = rssi * ATHN_RSSI_EP_MULTIPLIER;
+	}
+	avg = rssi;
+	if (ani->last_rssi != ATHN_RSSI_DUMMY_MARKER)
+		avg = (ani->last_rssi + ATHN_RSSI_EP_MULTIPLIER / 2) /
+		    ATHN_RSSI_EP_MULTIPLIER;
+	if (avg < 0)
+		avg = 0;
+	ani->avg_beacon_rssi = avg;
 }
 
 uint8_t
@@ -2425,9 +2478,8 @@ athn_set_hostap_timers(struct athn_softc *sc)
 #endif
 
 /*
- * Program the hardware MAC address and BSSID mask, as Linux
- * ath_hw_setbssidmask(). The chip accepts unicast frames for any address
- * that matches hw_macaddr in the bits set in bssid_mask.
+ * Set the hardware MAC address and BSSID mask, copy of Linux
+ * ath_hw_setbssidmask(). Departure from OpenBSD mask approach.
  */
 void
 athn_set_mac_bssid_mask(struct athn_softc *sc)
@@ -2696,6 +2748,9 @@ athn_hw_reset(struct athn_softc *sc, struct ieee80211_channel *c,
 		device_printf(sc->sc_dev, "could not set channel\n");
 		return (error);
 	}
+	/* The INI has been written, so read its ANI values. */
+	if (ops->ani_cache_ini != NULL)
+		ops->ani_cache_ini(sc);
 //	sc->curchan = c;
 	ic->ic_curchan = c;
 	sc->curchanext = extc;

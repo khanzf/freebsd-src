@@ -128,6 +128,7 @@ void	ar5008_disable_ofdm_weak_signal(struct athn_softc *);
 void	ar5008_set_cck_weak_signal(struct athn_softc *, int);
 void	ar5008_set_firstep_level(struct athn_softc *, int);
 void	ar5008_set_spur_immunity_level(struct athn_softc *, int);
+void	ar5008_ani_cache_ini(struct athn_softc *);
 
 /* Extern functions. */
 void	athn_stop(struct ifnet *, int);
@@ -193,6 +194,7 @@ ar5008_attach(struct athn_softc *sc)
 	ops->set_cck_weak_signal = ar5008_set_cck_weak_signal;
 	ops->set_firstep_level = ar5008_set_firstep_level;
 	ops->set_spur_immunity_level = ar5008_set_spur_immunity_level;
+	ops->ani_cache_ini = ar5008_ani_cache_ini;
 
 	/* Set MAC registers offsets. */
 	sc->obs_off = AR_OBS;
@@ -2946,28 +2948,35 @@ ar5008_set_noise_immunity_level(struct athn_softc *sc, int level)
 	AR_WRITE_BARRIER(sc);
 }
 
+/*
+ * Turn OFDM weak signal detection on with the INI thresholds, which
+ * ar5008_ani_cache_ini() read, as Linux ar5008_hw_ani_control_new() in
+ * drivers/net/wireless/ath/ath9k/ar5008_phy.c does.
+ */
 void
 ar5008_enable_ofdm_weak_signal(struct athn_softc *sc)
 {
+	struct athn_ani *ani = &sc->ani;
 	uint32_t reg;
 
 	reg = AR_READ(sc, AR_PHY_SFCORR_LOW);
-	reg = RW(reg, AR_PHY_SFCORR_LOW_M1_THRESH_LOW, 50);
-	reg = RW(reg, AR_PHY_SFCORR_LOW_M2_THRESH_LOW, 40);
-	reg = RW(reg, AR_PHY_SFCORR_LOW_M2COUNT_THR_LOW, 48);
+	reg = RW(reg, AR_PHY_SFCORR_LOW_M1_THRESH_LOW, ani->m1_thresh_low);
+	reg = RW(reg, AR_PHY_SFCORR_LOW_M2_THRESH_LOW, ani->m2_thresh_low);
+	reg = RW(reg, AR_PHY_SFCORR_LOW_M2COUNT_THR_LOW,
+	    ani->m2_count_thr_low);
 	AR_WRITE(sc, AR_PHY_SFCORR_LOW, reg);
 
 	reg = AR_READ(sc, AR_PHY_SFCORR);
-	reg = RW(reg, AR_PHY_SFCORR_M1_THRESH, 77);
-	reg = RW(reg, AR_PHY_SFCORR_M2_THRESH, 64);
-	reg = RW(reg, AR_PHY_SFCORR_M2COUNT_THR, 16);
+	reg = RW(reg, AR_PHY_SFCORR_M1_THRESH, ani->m1_thresh);
+	reg = RW(reg, AR_PHY_SFCORR_M2_THRESH, ani->m2_thresh);
+	reg = RW(reg, AR_PHY_SFCORR_M2COUNT_THR, ani->m2_count_thr);
 	AR_WRITE(sc, AR_PHY_SFCORR, reg);
 
 	reg = AR_READ(sc, AR_PHY_SFCORR_EXT);
-	reg = RW(reg, AR_PHY_SFCORR_EXT_M1_THRESH_LOW, 50);
-	reg = RW(reg, AR_PHY_SFCORR_EXT_M2_THRESH_LOW, 40);
-	reg = RW(reg, AR_PHY_SFCORR_EXT_M1_THRESH, 77);
-	reg = RW(reg, AR_PHY_SFCORR_EXT_M2_THRESH, 64);
+	reg = RW(reg, AR_PHY_SFCORR_EXT_M1_THRESH_LOW, ani->m1_thresh_low_ext);
+	reg = RW(reg, AR_PHY_SFCORR_EXT_M2_THRESH_LOW, ani->m2_thresh_low_ext);
+	reg = RW(reg, AR_PHY_SFCORR_EXT_M1_THRESH, ani->m1_thresh_ext);
+	reg = RW(reg, AR_PHY_SFCORR_EXT_M2_THRESH, ani->m2_thresh_ext);
 	AR_WRITE(sc, AR_PHY_SFCORR_EXT, reg);
 
 	AR_SETBITS(sc, AR_PHY_SFCORR_LOW,
@@ -3015,17 +3024,29 @@ ar5008_set_cck_weak_signal(struct athn_softc *sc, int high)
 	AR_WRITE_BARRIER(sc);
 }
 
+/*
+ * As Linux ar5008_hw_ani_control_new() ATH9K_ANI_FIRSTEP_LEVEL in
+ * drivers/net/wireless/ath/ath9k/ar5008_phy.c.
+ */
 void
 ar5008_set_firstep_level(struct athn_softc *sc, int level)
 {
 	uint32_t reg;
 
 	reg = AR_READ(sc, AR_PHY_FIND_SIG);
-	reg = RW(reg, AR_PHY_FIND_SIG_FIRSTEP, level * 4);
+	reg = RW(reg, AR_PHY_FIND_SIG_FIRSTEP, level * 2);
 	AR_WRITE(sc, AR_PHY_FIND_SIG, reg);
+
+	reg = AR_READ(sc, AR9002_PHY_FIND_SIG_LOW);
+	reg = RW(reg, AR9002_PHY_FIND_SIG_LOW_FIRSTEP_LOW, level * 2);
+	AR_WRITE(sc, AR9002_PHY_FIND_SIG_LOW, reg);
 	AR_WRITE_BARRIER(sc);
 }
 
+/*
+ * As Linux ar5008_hw_ani_control_new() ATH9K_ANI_SPUR_IMMUNITY_LEVEL in
+ * drivers/net/wireless/ath/ath9k/ar5008_phy.c.
+ */
 void
 ar5008_set_spur_immunity_level(struct athn_softc *sc, int level)
 {
@@ -3034,5 +3055,43 @@ ar5008_set_spur_immunity_level(struct athn_softc *sc, int level)
 	reg = AR_READ(sc, AR_PHY_TIMING5);
 	reg = RW(reg, AR_PHY_TIMING5_CYCPWR_THR1, (level + 1) * 2);
 	AR_WRITE(sc, AR_PHY_TIMING5, reg);
+
+	reg = AR_READ(sc, AR_PHY_EXT_CCA(0));
+	reg = RW(reg, AR_PHY_EXT_CCA_CYCPWR_THR1, (level + 1) * 2 - 1);
+	AR_WRITE(sc, AR_PHY_EXT_CCA(0), reg);
 	AR_WRITE_BARRIER(sc);
+}
+
+/*
+ * Copied from Linux's ar5008_hw_ani_cache_ini_regs in 
+ * drivers/net/wireless/ath/ath9k/ar5008_phy.c.
+ * Called by ath9k_hw_reset() in
+ * drivers/net/wireless/ath/ath9k/hw.c calls after each full reset.
+ * I do not fully understand it, but it works
+ */
+void
+ar5008_ani_cache_ini(struct athn_softc *sc)
+{
+	struct athn_ani *ani = &sc->ani;
+	uint32_t reg;
+
+	reg = AR_READ(sc, AR_PHY_SFCORR);
+	ani->m1_thresh = MS(reg, AR_PHY_SFCORR_M1_THRESH);
+	ani->m2_thresh = MS(reg, AR_PHY_SFCORR_M2_THRESH);
+	ani->m2_count_thr = MS(reg, AR_PHY_SFCORR_M2COUNT_THR);
+
+	reg = AR_READ(sc, AR_PHY_SFCORR_LOW);
+	ani->m1_thresh_low = MS(reg, AR_PHY_SFCORR_LOW_M1_THRESH_LOW);
+	ani->m2_thresh_low = MS(reg, AR_PHY_SFCORR_LOW_M2_THRESH_LOW);
+	ani->m2_count_thr_low = MS(reg, AR_PHY_SFCORR_LOW_M2COUNT_THR_LOW);
+
+	reg = AR_READ(sc, AR_PHY_SFCORR_EXT);
+	ani->m1_thresh_low_ext = MS(reg, AR_PHY_SFCORR_EXT_M1_THRESH_LOW);
+	ani->m2_thresh_low_ext = MS(reg, AR_PHY_SFCORR_EXT_M2_THRESH_LOW);
+	ani->m1_thresh_ext = MS(reg, AR_PHY_SFCORR_EXT_M1_THRESH);
+	ani->m2_thresh_ext = MS(reg, AR_PHY_SFCORR_EXT_M2_THRESH);
+
+	ani->spur_immunity_level = ATHN_ANI_SPUR_IMMUNE_LVL;
+	ani->firstep_level = ATHN_ANI_FIRSTEP_LVL;
+	ani->ofdm_weak_signal = 1;
 }

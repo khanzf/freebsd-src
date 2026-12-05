@@ -568,6 +568,7 @@ struct athn_usb_softc {
 	/* Periodic calibration, queued by sc_sc.calib_to. */
 	struct task			usc_calib_task;
 	int				usc_calib_on;
+	int				usc_calib_ticks;
 
 	u_int				flags;
 #define ATHN_USB_FLAG_AR7010	0x01

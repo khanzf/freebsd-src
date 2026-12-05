@@ -252,6 +252,17 @@ void		athn_start_noisefloor_calib(struct athn_softc *, int);
 void		athn_usb_calib_to(void *);
 void		athn_usb_calib_task(void *, int);
 void		athn_usb_calib_start(struct athn_usb_softc *);
+/* Approach here is a copy from Linux */
+void		athn_ani_init(struct athn_softc *);
+void		athn_ani_monitor(struct athn_softc *);
+void		athn_ani_beacon_rssi(struct athn_softc *,
+		    const struct ieee80211_frame *, int);
+
+/*
+ * These values were copied from Linux.
+ */
+#define ATHN_USB_ANI_INTERVAL	(hz / 10)
+#define ATHN_USB_CALIB_TICKS	5
 int		athn_hw_reset(struct athn_softc *, struct ieee80211_channel *,
 		    struct ieee80211_channel *, int);
 void		athn_updateedca(struct ieee80211com *);
@@ -438,8 +449,6 @@ athn_usb_data_rx_callback(struct usb_xfer *xfer, usb_error_t error)
 		// Here we already have data->buf populated
 		// So I will print it out here so we can look at the contents.
 		// There are magic bytes that we should see after the first 2 bytes.
-		/* RX_DATA is polled from firmware boot on (like Linux). do not
-		 * hand anything to net80211 before the interface is running. */
 		if (sc->sc_running)
 			athn_usb_rxeof(data, actlen, &ml);
 		STAILQ_INSERT_TAIL(&usc->usc_rx_inactive, data, next);
@@ -525,12 +534,6 @@ athn_usb_data_tx_callback(struct usb_xfer *xfer, usb_error_t error)
 		/* FALLTHROUGH */
 	case USB_ST_SETUP:
 tr_setup:
-		/*
-		 * Copy as many queued frames as fit into one transfer, as Linux
-		 * __hif_usb_tx() does. Each frame already starts with its own
-		 * stream header. A frame that follows another starts on a
-		 * 4-byte boundary and the gap is zero filled.
-		 */
 		pc = usbd_xfer_get_frame(xfer, 0);
 		off = 0;
 		nframes = 0;
@@ -759,13 +762,12 @@ fail:
 }
 
 /*
- * Put the target into full sleep before the reboot word when the interface
- * was never brought up (so athn_usb_stop() will not run). Linux always leaves
- * the chip in FULL_SLEEP (AR_RC = AHB|HOSTIF) before ath9k_hif_usb_reboot():
- * via ath9k_htc_stop() if the interface was up, and via ath9k_hw_deinit()
- * -> ath9k_hw_setpower(FULL_SLEEP) otherwise. Mirror the latter only:
- * the WMI DISABLE_INTR/DRAIN_TXQ_ALL/STOP_RECV + reset sequence of the "up"
- * path made the firmware stall here (replies > 1 s late, EP4 TX timeout).
+ * Put the target into full sleep before the reboot message when the interface
+ * was never brought up so athn_usb_stop() will not run. Linux always leaves
+ * the chip in FULL_SLEEP (AR_RC = AHB|HOSTIF) before ath9k_hif_usb_reboot(),
+ * via ath9k_htc_stop() if the interface was up and via ath9k_hw_deinit()
+ * to ath9k_hw_setpower(FULL_SLEEP) otherwise.
+ * It works and I'm not going to touch it but I do not understand why.
  */
 static void
 athn_usb_powerdown(struct athn_softc *sc)
@@ -842,35 +844,13 @@ athn_usb_detach(device_t self)
 	struct ieee80211com *ic = &sc->sc_ic;
 	int unplugged, usb_detach;
 
-	/*
-	 * Linux: unplugged = (udev->state == USB_STATE_NOTATTACHED).
-	 * FreeBSD marks the udev DETACHED before calling driver detach on
-	 * a physical unplug, but not on kldunload/devctl detach.
-	 *
-	 * If the device is gone, every WMI command would sit out its full
-	 * timeout (athn_reset() alone polls AR_RTC_RC up to 1000 times), so
-	 * clear sc_attached up front: athn_usb_wmi_xcmd() and athn_usb_stop()
-	 * both bail on it. Same idea as AH_UNPLUGGED in ath9k_wmi_cmd().
+	/* Check if the device was yanked out/unplugged.
+	 * FreeBSD marks the device as DETACHED before calling tdriver detachment
+	 * on a physical unplugged device, but not on kldunload.
+	 * If the device is gone, every WMI waits on timeout and prevents kldunload
 	 */
 	unplugged = (usc->sc_udev == NULL || !usbd_device_attached(usc->sc_udev));
 
-	/*
-	 * newbus holds Giant, not a lock of its own, while it detaches a
-	 * device, and Giant is released whenever this function sleeps. A
-	 * physical unplug during a kldunload or devctl detach therefore
-	 * starts a second detach of the same device while the first one
-	 * sleeps, and both would free the same resources.
-	 *
-	 * Only one detach may free the resources. A detach by the USB stack,
-	 * for an unplug or a reset, must succeed, since the USB stack panics
-	 * otherwise. The USB stack holds the enumeration lock of the device
-	 * while it detaches it, and a kldunload or devctl detach does not.
-	 * So a second detach by the USB stack makes the first one give up
-	 * with EBUSY, waits for it, and then detaches the device itself
-	 * unless the first one already freed everything. The kldunload then
-	 * fails and the module stays loaded, so no detach returns into
-	 * unloaded code. Any other second detach gives up with EBUSY.
-	 */
 	usb_detach = (usc->sc_udev != NULL && usbd_enum_is_locked(usc->sc_udev));
 	if (usc->detach_state != ATHN_USB_DETACH_NONE) {
 		if (!usb_detach)
@@ -908,11 +888,9 @@ athn_usb_detach(device_t self)
 	}
 
 	/*
-	 * Quiesce the target like ath9k_htc_stop(): WMI DISABLE_INTR /
-	 * DRAIN_TXQ_ALL / STOP_RECV, then phy_disable + hw_disable + full
-	 * sleep. Only needed if the interface was brought up.
+	 * Stop the device, following ath9k_htc_stop(): WMI DISABLE_INTR /
+	 * DRAIN_TXQ_ALL / STOP_RECV, then phy_disable + hw_disable + full sleep
 	 */
-	/* net80211 may be stopping the device right now, see athn_usb_stop(). */
 	ATHN_LOCK(sc);
 	while (usc->stopping)
 		mtx_sleep(&usc->stopping, &sc->sc_mtx, 0, "athnstop", hz);
@@ -930,22 +908,7 @@ athn_usb_detach(device_t self)
 	ATHN_UNLOCK(sc);
 	callout_drain(&usc->txs_to);
 
-	/*
-	 * Drop the firmware and send the target back to its ROM bootloader,
-	 * like ath9k_hif_usb_disconnect():
-	 *
-	 *	if (!unplugged && (hif_dev->flags & HIF_USB_READY))
-	 *		ath9k_hif_usb_reboot(udev);
-	 *
-	 * Without this the next attach finds our firmware still running,
-	 * AR_FW_DOWNLOAD goes nowhere and AR_HTC_MSG_READY never arrives.
-	 *
-	 * Linux kills every URB (ath9k_hif_usb_dev_deinit) before the
-	 * reboot; do the same for everything but the TX interrupt pipe we
-	 * send the reboot word on, so RX_DATA's error path does not spin
-	 * resubmitting against a target that is going away.
-	 * usbd_transfer_drain() takes the xfer mutex itself: call unlocked.
-	 */
+	/* Copy Linux's behavior, clear out the transfers and reboot the device */
 	if (!unplugged && (usc->flags & ATHN_USB_FLAG_FW_RUNNING)) {
 		usbd_transfer_drain(usc->usc_xfer[ATHN_TX_DATA]);
 		usbd_transfer_drain(usc->usc_xfer[ATHN_RX_DATA]);
@@ -1034,18 +997,6 @@ yield:
 	return (EBUSY);
 }
 
-/*
- * Firmware VAPs follow net80211 vaps, as Linux ath9k_htc_add_interface()
- * and ath9k_htc_remove_interface() do. A vap gets a VAP slot when it is
- * created. Its firmware VAP and own node exist only while the device runs,
- * since athn_usb_stop() removes them all and athn_usb_init() creates them
- * again for every vap.
- */
-
-/*
- * Pick the hardware operating mode from all vaps, as Linux
- * ath9k_htc_set_opmode(). With only monitor vaps it stays monitor.
- */
 void
 athn_usb_update_opmode(struct athn_usb_softc *usc)
 {
@@ -1080,11 +1031,7 @@ athn_usb_update_opmode(struct athn_usb_softc *usc)
 		ic->ic_opmode = IEEE80211_M_MONITOR;
 }
 
-/*
- * Pick the hardware MAC address and BSSID mask from all vaps, as Linux
- * ath9k_htc_set_mac_bssid_mask(). The first vap gives the address, and the
- * mask clears every bit in which another vap address differs from it.
- */
+// Copy of how Linux does MAC/BSSID mask for VAPs
 void
 athn_usb_update_macaddr(struct athn_usb_softc *usc)
 {
@@ -1122,8 +1069,8 @@ athn_usb_is_vif_sta(struct athn_usb_softc *usc, int sta_index)
 
 /*
  * Create the firmware VAP of a vap and its own node, which carries
- * management frames before association, as Linux
- * ath9k_htc_add_interface().
+ * management frames before association.
+ * Copied concepts from Linux's ath9k_htc_add_interface().
  */
 int
 athn_usb_vap_fw_create(struct athn_usb_softc *usc, struct athn_vap *avp)
@@ -1194,9 +1141,7 @@ athn_usb_vap_fw_create(struct athn_usb_softc *usc, struct athn_vap *avp)
 }
 
 /*
- * Remove a firmware VAP and its own node, as Linux
- * ath9k_htc_remove_interface(). Does nothing if the VAP is not in the
- * firmware.
+ * Remove a firmware VAP and node, like Linux behavior
  */
 void
 athn_usb_vap_fw_remove(struct athn_usb_softc *usc, int index)
@@ -1347,7 +1292,8 @@ athn_usb_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit
 
 	/*
 	 * Take a VAP slot. If the device already runs, create the firmware
-	 * VAP now, as Linux ath9k_htc_add_interface(). Otherwise
+	 * VAP now, as Linux does in ath9k_htc_add_interface()
+	 * drivers/net/wireless/ath/ath9k/htc_drv_main.c. Otherwise
 	 * athn_usb_init() creates it when the device comes up.
 	 */
 	ATHN_LOCK(sc);
@@ -1416,6 +1362,7 @@ athn_usb_attachhook(device_t self)
 	if (error != 0) {
 		return (ENXIO);
 	}
+	athn_ani_init(sc);
 	usc->sc_athn_attached = 1;
 	/* Override some operations for USB. */
 
@@ -1951,8 +1898,7 @@ athn_usb_load_firmware(struct athn_usb_softc *usc)
 	/*
 	 * Linux (ath9k_hif_usb_dev_init) submits the bulk RX URBs right after
 	 * the download, so EP2 is always polled, even if the interface never
-	 * comes up. Without it, the warm reboot from a never-started target
-	 * wedges the chip's USB on the next attach.
+	 * comes up.
 	 */
 	usbd_transfer_start(usc->usc_xfer[ATHN_RX_DATA]);
 	retries = 10;
@@ -1963,15 +1909,6 @@ athn_usb_load_firmware(struct athn_usb_softc *usc)
 	}
 	if (error == 0 && usc->wait_msg_id != 0) {
 		error = cv_timedwait(&usc->cv_msg, &sc->sc_mtx, 2 * hz);
-		/*
-		 * After a warm reboot (driver reload) the target keeps its
-		 * USB data toggles, while FreeBSD's xHCI driver resets ours to
-		 * DATA0 whenever a pipe is (re)configured. On a mismatch the
-		 * host ACKs and silently drops one IN packet, which here is
-		 * AR_HTC_MSG_READY; the toggles are back in sync after that.
-		 * So do not fail on a lost READY: htc_setup's connect-service
-		 * exchange (with retry) tells us whether the target is alive.
-		 */
 		if (error == EWOULDBLOCK) {
 			device_printf(sc->sc_dev, "no READY from target "
 			    "(lost to a data toggle mismatch?), continuing\n");
@@ -2502,9 +2439,14 @@ athn_usb_calib_task(void *arg, int pending)
 		return;
 	}
 	/* Skip while scanning, since the radio may be on another channel. */
-	if ((ic->ic_flags & IEEE80211_F_SCAN) == 0)
-		athn_periodic_calib(sc);
-	callout_reset(&sc->calib_to, ATHN_CALIB_INTERVAL, athn_usb_calib_to,
+	if ((ic->ic_flags & IEEE80211_F_SCAN) == 0) {
+		athn_ani_monitor(sc);
+		if (++usc->usc_calib_ticks >= ATHN_USB_CALIB_TICKS) {
+			usc->usc_calib_ticks = 0;
+			athn_periodic_calib(sc);
+		}
+	}
+	callout_reset(&sc->calib_to, ATHN_USB_ANI_INTERVAL, athn_usb_calib_to,
 	    usc);
 	ATHN_UNLOCK(sc);
 }
@@ -2528,7 +2470,8 @@ athn_usb_calib_start(struct athn_usb_softc *usc)
 	sc->iqcal_ticks = ticks;
 	athn_start_noisefloor_calib(sc, 1);
 	usc->usc_calib_on = 1;
-	callout_reset(&sc->calib_to, ATHN_CALIB_INTERVAL, athn_usb_calib_to,
+	usc->usc_calib_ticks = 0;
+	callout_reset(&sc->calib_to, ATHN_USB_ANI_INTERVAL, athn_usb_calib_to,
 	    usc);
 }
 
@@ -2556,6 +2499,7 @@ athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
 
 	switch(ostate) {
 	case IEEE80211_S_RUN:
+		memset(sc->ani.bssid, 0, sizeof(sc->ani.bssid));
 		if (vap->iv_opmode == IEEE80211_M_STA) {
 			athn_usb_remove_node(usc, vap->iv_bss);
 			reg = AR_READ(sc, AR_RX_FILTER);
@@ -2638,6 +2582,9 @@ athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
 		}
 		athn_usb_wmi_xcmd(usc, AR_WMI_CMD_ENABLE_INTR,
 		    &imask, sizeof(imask), NULL);
+		/* Start averaging the beacon RSSI of the new BSS for ANI. */
+		IEEE80211_ADDR_COPY(sc->ani.bssid, vap->iv_bss->ni_bssid);
+		sc->ani.last_rssi = ATHN_RSSI_DUMMY_MARKER;
 		athn_usb_calib_start(usc);
 		break;
 	case IEEE80211_S_CSA:
@@ -2992,7 +2939,7 @@ athn_usb_node_set_rates(struct athn_usb_softc *usc, struct ieee80211_node *ni)
 
 		if (maxmcs > 8 && j > 8)	/* dual-stream MIMO rates */
 			rate.capflags |= htobe32(AR_RC_DS_FLAG);
-		/* Use short GI if both sides support it, as Linux does. */
+		// I don't know what Guard Interval is */
 		if ((ni->ni_htcap & IEEE80211_HTCAP_SHORTGI20) &&
 		    (ni->ni_vap->iv_flags_ht & IEEE80211_FHT_SHORTGI20))
 			rate.capflags |= htobe32(AR_RC_SGI_FLAG);
@@ -3412,23 +3359,7 @@ athn_usb_swba(struct athn_usb_softc *usc)
 }
 #endif
 
-/*
- * Firmware Tx status, as Linux ath9k_htc. When the USB transfer of a frame
- * completes, the frame waits in its status slot until the firmware report
- * with its cookie arrives, and is then completed with the result. A report
- * can arrive before the USB completion, so it is kept in the slot until
- * then.
- *
- * The firmware drops reports when its report buffers are full. Each
- * hardware queue completes its frames in order and the firmware reports
- * them in that order, so a report also shows that every frame sent before
- * it on the same endpoint is done. Such a frame without a report counts as
- * sent, as all frames did before the reports were used. Linux instead
- * waits for these frames until its timeout. A frame that has no later
- * report either counts as sent after ATHN_USB_TXS_TIMEOUT.
- */
-
-/* Legacy rates in 500 kb/s units, in the order of the firmware rate table. */
+/* Values copied from Linux code */
 static const uint8_t athn_usb_txs_rates[] = {
 	2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108
 };
@@ -3485,7 +3416,6 @@ athn_usb_txs_rate(struct athn_usb_softc *usc, struct ieee80211_node *ni,
 		ieee80211_node_set_txrate_ht_mcsrate(ni, idx);
 		return;
 	}
-	/* The 5 GHz rate table has no CCK rates, as Linux. */
 	if (IEEE80211_IS_CHAN_5GHZ(ic->ic_curchan))
 		idx += 4;
 	if (idx < nitems(athn_usb_txs_rates))
@@ -3613,7 +3543,10 @@ athn_usb_txs_flush(struct athn_usb_softc *usc)
 
 /*
  * Firmware counters, as the tgt_int_stats, tgt_tx_stats and tgt_rx_stats
- * files of Linux ath9k_htc in debugfs. The firmware sends them big endian.
+ * debugfs files of Linux, read_file_tgt_int_stats(),
+ * read_file_tgt_tx_stats() and read_file_tgt_rx_stats() in
+ * drivers/net/wireless/ath/ath9k/htc_drv_debug.c. The firmware sends them
+ * big endian.
  */
 static int
 athn_usb_fw_stats_sysctl(SYSCTL_HANDLER_ARGS)
@@ -4042,6 +3975,9 @@ athn_usb_rx_frame(struct athn_usb_softc *usc, struct mbuf *m, struct mbufq *ml)
 		}
 		wh = mtod(m, struct ieee80211_frame *);
 	}
+	/* RSSI is not valid for A-MPDU subframes other than the last. */
+	if (!rs->rs_moreaggr && rs->rs_rssi != -128)
+		athn_ani_beacon_rssi(&usc->sc_sc, wh, rs->rs_rssi);
 #if 0
 #if NBPFILTER > 0
 	if (__predict_false(sc->sc_drvbpf != NULL))
@@ -4053,15 +3989,6 @@ athn_usb_rx_frame(struct athn_usb_softc *usc, struct mbuf *m, struct mbufq *ml)
 	/* Trim 802.11 FCS after radiotap. */
 	m_adj(m, -IEEE80211_CRC_LEN);
 
-	/*
-	 * Send the frame to the 802.11 layer with its signal values, as Linux
-	 * ath9k_cmn_process_rssi(). rs_rssi is in dB above the noise floor.
-	 * The Rx status has no noise field, so the noise floor comes from
-	 * calibration (athn_update_noise()). Only the last subframe of an
-	 * A-MPDU has a valid RSSI. The others get ATHN_RSSI_BAD, the value the
-	 * chip itself uses when it has no measurement. net80211 leaves values
-	 * below -20 out of its RSSI average.
-	 */
 	memset(&rxi, 0, sizeof(rxi));
 	rxi.r_flags = IEEE80211_R_NF | IEEE80211_R_RSSI;
 	rxi.c_nf = usc->sc_sc.noise;
@@ -4441,7 +4368,8 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 	 * Copy the frame. The hardware expects the payload to start on a
 	 * 4-byte boundary and strips the padding after the 802.11 header
 	 * before transmitting. QoS data headers are 26 bytes, so they need 2
-	 * bytes of padding. Linux ath9k_htc pads the same way.
+	 * bytes of padding. Linux ath9k_htc_tx() in
+	 * drivers/net/wireless/ath/ath9k/htc_drv_main.c pads the same way.
 	 */
 	hdrlen = ieee80211_anyhdrsize(wh);
 	padsize = hdrlen & 3;

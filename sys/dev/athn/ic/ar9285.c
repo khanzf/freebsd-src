@@ -678,18 +678,27 @@ ar9285_cl_cal(struct athn_softc *sc, struct ieee80211_channel *c,
 	return (0);
 }
 
+/*
+ * Copy from Linux's ar9271Modes_9271_ANI_reg in
+ * drivers/net/wireless/ath/ath9k/ar9002_initvals.h.
+ */
 void
 ar9271_load_ani(struct athn_softc *sc)
 {
 //#if NATHN_USB > 0
 	/* Write ANI registers. */
+	uint32_t reg;
+
 	AR_WRITE(sc, AR_PHY_DESIRED_SZ, 0x6d4000e2);
-	AR_WRITE(sc, AR_PHY_AGC_CTL1,   0x3139605e);
+	AR_WRITE(sc, AR_PHY_AGC_CTL1,   0x3137605e);
 	AR_WRITE(sc, AR_PHY_FIND_SIG,   0x7ec84d2e);
 	AR_WRITE(sc, AR_PHY_SFCORR_LOW, 0x06903881);
 	AR_WRITE(sc, AR_PHY_SFCORR,     0x5ac640d0);
-	AR_WRITE(sc, AR_PHY_CCK_DETECT, 0x803e68c8);
-	AR_WRITE(sc, AR_PHY_TIMING5,    0xd00a8007);
+	reg = AR_READ(sc, AR_PHY_CCK_DETECT);
+	reg = RW(reg, AR_PHY_CCK_DETECT_WEAK_SIG_THR_CCK,
+	    MS(0x803e68c8, AR_PHY_CCK_DETECT_WEAK_SIG_THR_CCK));
+	AR_WRITE(sc, AR_PHY_CCK_DETECT, reg);
+	AR_WRITE(sc, AR_PHY_TIMING5,    0xd00a800d);
 	AR_WRITE(sc, AR_PHY_SFCORR_EXT, 0x05eea6d4);
 	AR_WRITE_BARRIER(sc);
 //#endif	/* NATHN_USB */
