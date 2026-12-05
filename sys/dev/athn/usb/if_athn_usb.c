@@ -432,10 +432,8 @@ athn_usb_data_rx_callback(struct usb_xfer *xfer, usb_error_t error)
 	case USB_ST_TRANSFERRED:
 		DPRINTF(("TEST DPRINTF\n"));
 		data = STAILQ_FIRST(&usc->usc_rx_active);
-		if (data == NULL) {
-			printf("goto tr_setup\n");
+		if (data == NULL)
 			goto tr_setup;
-		}
 		STAILQ_REMOVE_HEAD(&usc->usc_rx_active, next);
 		// Here we already have data->buf populated
 		// So I will print it out here so we can look at the contents.
@@ -450,10 +448,8 @@ athn_usb_data_rx_callback(struct usb_xfer *xfer, usb_error_t error)
 	case USB_ST_SETUP:
 tr_setup:
 		data = STAILQ_FIRST(&usc->usc_rx_inactive);
-		if (data == NULL) {
-			printf("early drop 1\n");
+		if (data == NULL)
 			return;
-		}
 		STAILQ_REMOVE_HEAD(&usc->usc_rx_inactive, next);
 		STAILQ_INSERT_TAIL(&usc->usc_rx_active, data, next);
 
@@ -488,8 +484,7 @@ tr_setup:
 	default: /* Error */
 		/* Copied from ural */
 		if (error != USB_ERR_CANCELLED) {
-		usbd_xfer_set_stall(xfer);
-			printf("Error, but setting up TR setup\n");
+			usbd_xfer_set_stall(xfer);
 			goto tr_setup;
 		}
 		break;
@@ -795,21 +790,18 @@ athn_usb_powerdown(struct athn_softc *sc)
 }
 
 /*
- * Reset the data toggle of every pipe on both sides before talking to the
- * target. The 0xffffffff reboot word does not reset the AR9271's USB core
- * (_fw_usb_suspend_reboot() only resets the USB DMA and jumps to boot), so
- * the device keeps its endpoint toggles across a driver reload, while
- * FreeBSD's xHCI driver reconfigures the endpoints of a newly set-up pipe
- * (sequence number back to DATA0). Linux keeps the host toggles across
- * rmmod/modprobe, so the two sides stay in sync there. A mismatch makes the
- * host silently drop READY. Same sequence as ugen's clear-stall:
- * CLEAR_FEATURE(ENDPOINT_HALT) (device side), then usbd_clear_data_toggle().
+ * Reset the data toggle of every pipe on both sides.
+ * Firmware reboot does not reset the AR9271's USB core.
  */
 static void
 athn_usb_clear_toggles(struct athn_usb_softc *usc)
 {
-	static const int pipes[] = { ATHN_TX_DATA, ATHN_RX_DATA,
-	    ATHN_RX_INTR, ATHN_TX_INTR };
+	static const int pipes[] = {
+		ATHN_TX_DATA,
+		ATHN_RX_DATA,
+		ATHN_RX_INTR,
+		ATHN_TX_INTR
+	};
 	struct usb_device_request req;
 	struct usb_endpoint *ep;
 	usb_error_t err;
@@ -968,7 +960,6 @@ athn_usb_detach(device_t self)
 
 //	if (usc->sc_athn_attached) {
 //		printf("Going into athn_detach\n");
-	printf("Put this back in, out of athn_detach\n");
 //	athn_detach(sc);
 //		printf("Post athn_detach\n");
 //	}
@@ -979,9 +970,7 @@ athn_usb_detach(device_t self)
 //	usbd_ref_wait(usc->sc_udev);
 
 	/* Abort and close Tx/Rx pipes. */
-	printf("Before close pipes\n");
 	athn_usb_close_pipes(usc);
-	printf("After close pipes\n");
 
 	ATHN_LOCK(sc);
 	sc->sc_attached = 0;
@@ -1001,15 +990,10 @@ athn_usb_detach(device_t self)
 	usc->rx_stream.left = 0;
 
 	/* Free Tx/Rx buffers. */
-	printf("Freeing buffers 1\n");
 	athn_usb_free_tx_cmd(usc);
-	printf("Freeing buffers 2\n");
 	athn_usb_free_tx_list(usc);
-	printf("Freeing buffers 3\n");
 	athn_usb_free_rx_list(usc);
-	printf("Freeing buffers 4\n");
 
-	printf("ieee80211_ifdetach next\n");
 	ieee80211_ifdetach(ic);
 	/* Freeing the nodes queued commands. */
 	athn_usb_wait_async(usc);
@@ -1022,9 +1006,7 @@ athn_usb_detach(device_t self)
 	sc->eep = NULL;
 	cv_destroy(&usc->cv_cmd);
 	cv_destroy(&usc->cv_msg);
-	printf("Destroy mutex\n");
 	mtx_destroy(&sc->sc_mtx);
-	printf("end of destroy\n");
 
 	usc->detach_freed = 1;
 	usc->detach_state = ATHN_USB_DETACH_NONE;
@@ -1173,7 +1155,7 @@ athn_usb_vap_fw_create(struct athn_usb_softc *usc, struct athn_vap *avp)
 	default:
 		return (EINVAL);
 	}
-	hvif.rtsthreshold = htobe16(2304);	/* As Linux */
+	hvif.rtsthreshold = htobe16(2304); /* Copying Linux driver */
 	error = athn_usb_wmi_xcmd(usc, AR_WMI_CMD_VAP_CREATE,
 	    &hvif, sizeof(hvif), NULL);
 	if (error != 0)
@@ -1242,9 +1224,7 @@ athn_usb_vap_delete(struct ieee80211vap *vap)
 	struct athn_softc *sc = ic->ic_softc;
 	struct athn_usb_softc *usc = (struct athn_usb_softc *)sc;
 
-	printf("Running %s %d\n", __func__, __LINE__);
 	ieee80211_vap_detach(vap);
-	printf("Post %s %d\n", __func__, __LINE__);
 
 	/*
 	 * The vap is stopped and out of ic_vaps. Remove its firmware VAP if
@@ -1329,7 +1309,6 @@ athn_usb_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit
 
 	if(ieee80211_vap_setup(ic, vap, name, unit, opmode, flags, bssid) != 0) {
 		free(avp, M_80211_VAP);
-		printf("Exiting VAP early, bad!\n");
 		return (NULL);
 	}
 
@@ -1603,7 +1582,6 @@ athn_usb_raw_xmit(struct ieee80211_node *ni, struct mbuf *m, const struct ieee80
 		goto error;
 	}
 	if (athn_usb_tx(usc, ni, m, bf, params) != 0) {
-		printf("athn_usb_tx fails!\n");
 		error = EIO;
 		goto error;
 	}
@@ -1786,19 +1764,20 @@ athn_usb_free_tx_list(struct athn_usb_softc *usc)
 int
 athn_usb_alloc_tx_cmd(struct athn_usb_softc *usc)
 {
+	struct athn_softc *sc = &usc->sc_sc;
 	struct athn_usb_tx_data *data = &usc->tx_cmd;
 
 	data->usc = usc;	/* Backpointer for callbacks. */
 
 	data->xfer = malloc(ATHN_USB_TXBUFSZ, M_USBDEV, M_NOWAIT | M_ZERO);
 	if (data->xfer == NULL) {
-		printf(": could not allocate xfer\n");
+		device_printf(sc->sc_dev, "could not allocate xfer\n");
 		return (ENOMEM);
 	}
 
 	data->buf = malloc(ATHN_USB_TXCMDSZ, M_USBDEV, M_NOWAIT | M_ZERO);
 	if (data->buf == NULL) {
-		printf(": could not allocate xfer buffer\n");
+		device_printf(sc->sc_dev, "could not allocate xfer buffer\n");
 		return (ENOMEM);
 	}
 	return (0);
@@ -2443,16 +2422,8 @@ athn_usb_read(struct athn_softc *sc, uint32_t addr)
 	addr = htobe32(addr);
 	error = athn_usb_wmi_xcmd(usc, AR_WMI_CMD_REG_READ,
 	    &addr, sizeof(addr), &val);
-	if (error != 0) {
-		/*
-		 * No print_kernel_stack() here: stack_print() resolves symbols
-		 * under kld_sx (shared), which panics ("excl->share") when this
-		 * runs from detach during kldunload, which holds kld_sx exclusively.
-		 */
-		if (sc->sc_attached)
-			printf("Returning 0xdeadbeef\n");
+	if (error != 0)
 		return (0xdeadbeef);
-	}
 
 	return (htobe32(val));
 }
@@ -2597,7 +2568,6 @@ athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
 
 	switch (nstate) {
 	case IEEE80211_S_INIT:
-		printf("nstate is IEEE80211_S_INIT\n");
 		/*
 		 * Vaps also go to INIT when they are deleted during detach,
 		 * after athn_usb_stop() has powered the chip down. The LED is
@@ -2607,17 +2577,14 @@ athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
 			athn_set_led(sc, 0);
 		break;
 	case IEEE80211_S_SCAN:
-		printf("nstate is IEEE80211_S_SCAN\n");
 		/* Make the LED blink while scanning. */
 		athn_set_led(sc, !sc->led_state);
-		printf("This is not complete IEEE80211_S_SCAN\n");
 		error = athn_usb_switch_chan(sc, ic->ic_curchan, NULL);
 		if (error)
 			device_printf(sc->sc_dev, "could not switch to channel %d\n",
 			    ieee80211_chan2ieee(ic, ic->ic_curchan));
 		break;
 	case IEEE80211_S_AUTH:
-		printf("This is not complete IEEE80211_S_AUTH, but should at least trigger\n");
 		athn_set_led(sc, 0);
 		error = athn_usb_switch_chan(sc, ic->ic_curchan, NULL);
 		if (error)
@@ -2627,11 +2594,6 @@ athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
 	case IEEE80211_S_ASSOC:
 		break;
 	case IEEE80211_S_RUN:
-
-        	if (vap->iv_bss)
-			printf("  Entering RUN with AP %6D\n", vap->iv_bss->ni_macaddr, ":");
-
-
 		athn_set_led(sc, 1);
 
 		if (vap->iv_opmode == IEEE80211_M_MONITOR)
@@ -2647,7 +2609,6 @@ athn_usb_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate,
 		athn_usb_wmi_cmd(usc, AR_WMI_CMD_DISABLE_INTR);
 //#ifndef IEEE80211_STA_ONLY
 		if (ic->ic_opmode == IEEE80211_M_HOSTAP) {
-			printf("Not certain that this should be done here.\n");
 			athn_usb_switch_chan(sc, ic->ic_curchan, NULL);
 			athn_set_hostap_timers(sc);
 			/* Enable software beacon alert interrupts. */
@@ -2689,7 +2650,6 @@ athn_usb_newassoc(struct ieee80211_node *ni, int isnew)
 	struct ieee80211com *ic = ni->ni_ic;
 	struct athn_usb_softc *usc = ic->ic_softc;
 	struct ieee80211vap *vap = an->vap;
-	printf("Working through %s...\n", __func__);
 
 	if (vap->iv_opmode != IEEE80211_M_HOSTAP &&
 	    vap->iv_state != IEEE80211_S_RUN)
@@ -3841,6 +3801,7 @@ athn_usb_intr_rx_callback(struct usb_xfer *xfer, usb_error_t usb_error)
 {
 	int actlen;
 	struct athn_usb_softc *usc = usbd_xfer_softc(xfer);
+	struct athn_softc *sc = &usc->sc_sc;
 	struct ar_htc_frame_hdr *htc;
 	struct ar_htc_msg_hdr *msg;
 	uint8_t *buf = usc->ibuf;
@@ -3922,7 +3883,7 @@ athn_usb_intr_rx_callback(struct usb_xfer *xfer, usb_error_t usb_error)
 			cv_broadcast(&usc->cv_msg);
 			break;
 		default:
-			printf("====HTC message %d ignored\n", msg_id); // This should be a debug message?
+			DPRINTF(("HTC message %d ignored\n", msg_id)); // This should be a debug message?
 			cv_broadcast(&usc->cv_msg); // Should this happen if its truly ignored?
 			break;
 		}
@@ -3940,7 +3901,7 @@ athn_usb_intr_rx_callback(struct usb_xfer *xfer, usb_error_t usb_error)
 	default:
 		if (usb_error == USB_ERR_CANCELLED)
 			break;		/* normal on drain/detach */
-		device_printf(usc->sc_sc.sc_dev,
+		device_printf(sc->sc_dev,
 		    "intr rx error: %s (waiting for msg 0x%x)\n",
 		    usbd_errstr(usb_error), usc->wait_msg_id);
 		/*
@@ -4118,14 +4079,12 @@ athn_usb_rx_frame(struct athn_usb_softc *usc, struct mbuf *m, struct mbufq *ml)
 */
 
 	if (!ieee80211_add_rx_params(m, &rxi)) {
-		printf("Failure to add add rx params\n");
+		DPRINTF(("Failure to add add rx params\n"));
 		goto skip;
 	}
 
-//	printf("ieee80211_add_rx_params succeeded, rssi=%d, nf=%d\n", rxi.c_rssi, rxi.c_nf);
-
 	if (mbufq_enqueue(ml, m)) {
-		printf("Unable to queue mbuf\n");
+		DPRINTF(("Unable to queue mbuf\n"));
 		goto skip;
 	}
 
@@ -4168,18 +4127,6 @@ athn_usb_rxeof(struct athn_usb_bulk_rx_data *data, int len, struct mbufq *ml)
 	struct mbuf *m;
 	uint16_t pktlen;
 	int off;
-
-/*
-	if (__predict_false(status != USBD_NORMAL_COMPLETION)) {
-		DPRINTF(("RX status=%d\n", status));
-		if (status == USBD_STALLED)
-			usbd_clear_endpoint_stall_async(usc->rx_data_pipe);
-		if (status != USBD_CANCELLED)
-			goto resubmit;
-		return;
-	}
-*/
-//	usbd_get_xfer_status(xfer, NULL, NULL, &len, NULL);
 
 	if (stream->left > 0) {
 		if (len >= stream->left) {
@@ -4544,10 +4491,8 @@ athn_usb_start(struct athn_softc *sc)
 //	if (!(ifp->if_flags & IFF_RUNNING) || ifq_is_oactive(&ifp->if_snd))
 //		return;
 
-	if (sc->sc_running == 0) {
-		printf("sc_running is 0, not transmitting\n");
+	if (sc->sc_running == 0)
 		return;
-	}
 
 	while ((m = mbufq_dequeue(&sc->sc_snd)) != NULL) {
 
@@ -4787,9 +4732,7 @@ athn_usb_init(struct athn_softc *sc)
 	if (error != 0)
 		goto fail;
 
-	printf("aaaabbbbb\n");
 	athn_rx_start(sc);
-	printf("ccccc aaaabbbbb\n");
 
 	/*
 	 * Create a firmware VAP with its own node for every vap, as Linux
@@ -4826,9 +4769,7 @@ athn_usb_init(struct athn_softc *sc)
 
 	/* We're ready to go. */
 	sc->sc_running = 1;
-	printf("Setting sc->sc_running = 1\n");
 
-	printf("Stuff below this needs to be updated...\n");
 	ATHN_UNLOCK(sc);
 	return (0);
 #if 0
@@ -4862,6 +4803,7 @@ athn_usb_init(struct athn_softc *sc)
 static int
 athn_usb_suspend(device_t self)
 {
+	printf("%s unimplemented.\n", __func__);
 #if 0
 	int error;
 	struct athn_usb_softc *usc = device_get_softc(self);
@@ -4870,7 +4812,6 @@ athn_usb_suspend(device_t self)
 
 	return (error);
 #endif
-	printf("Currently athn_usb_suspend disabled\n");
 	return 1;
 }
 
@@ -5007,7 +4948,6 @@ athn_usb_stop(struct athn_softc *sc)
 
 	usc->sc_curchan = NULL;
 	sc->sc_running = 0;
-	printf("Setting sc->sc_running = 0\n");
 
 	ATHN_LOCK(sc);
 	usc->stopping = 0;

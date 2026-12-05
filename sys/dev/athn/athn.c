@@ -312,10 +312,9 @@ athn_attach(struct athn_softc *sc)
 	ATHN_UNLOCK(sc);
 
 	if (!(sc->flags & ATHN_FLAG_USB)) {
-		printf("if usb?!\n");
 		error = sc->ops.dma_alloc(sc);
 		if (error != 0) {
-			printf("%s: could not allocate DMA resources\n",
+			device_printf(sc->sc_dev, "%s: could not allocate DMA resources\n",
 			    ic->ic_name);
 			return (error);
 		}
@@ -477,7 +476,6 @@ athn_detach(struct athn_softc *sc)
 {
 	printf("%s unimplemented\n", __func__);
 
-	printf("attached was set to %d, setting to 0\n", sc->sc_attached);
 	sc->sc_attached = 0;
 
 #if 0
@@ -2125,7 +2123,6 @@ athn_stop_rx_dma(struct athn_softc *sc)
 		DELAY(100);
 	}
 	DPRINTF(("Rx DMA failed to stop\n"));
-	printf("Rx DMA failed to stop\n");
 	return (ETIMEDOUT);
 }
 
@@ -2570,7 +2567,8 @@ athn_hw_reset(struct athn_softc *sc, struct ieee80211_channel *c,
 
 	/* XXX not if already awake */
 	if ((error = athn_set_power_awake(sc)) != 0) {
-		printf("%s: could not wakeup chip\n", ic->ic_name);
+		device_printf(sc->sc_dev, "could not wakeup chip\n");
+		//printf("attached was set to %d, setting to 0\n", sc->sc_attached);
 		return (error);
 	}
 
@@ -2601,14 +2599,13 @@ athn_hw_reset(struct athn_softc *sc, struct ieee80211_channel *c,
 	} else
 		error = athn_reset(sc, 0);
 	if (error != 0) {
-		printf("%s: could not reset chip (error=%d)\n",
-		    ic->ic_name, error);
+		device_printf(sc->sc_dev, "could not reset chip (error=%d)\n", error);
 		return (error);
 	}
 
 	/* XXX not if already awake */
 	if ((error = athn_set_power_awake(sc)) != 0) {
-		printf("%s: could not wakeup chip\n", ic->ic_name);
+		device_printf(sc->sc_dev, "%s: could not wakeup chip\n", ic->ic_name);
 		return (error);
 	}
 
@@ -2622,8 +2619,9 @@ athn_hw_reset(struct athn_softc *sc, struct ieee80211_channel *c,
 		if (sc->flags & ATHN_FLAG_RFSILENT_REVERSED)
 			reg = !reg;
 		if (!reg) {
-			printf("%s: radio is disabled by hardware switch\n",
-				 ic->ic_name);
+			device_printf(sc->sc_dev,
+			    "%s: radio is disabled by hardware switch\n",
+			    ic->ic_name);
 			return (EPERM);
 		}
 	}
@@ -2695,7 +2693,7 @@ athn_hw_reset(struct athn_softc *sc, struct ieee80211_channel *c,
 	AR_WRITE(sc, AR_RSSI_THR, SM(AR_RSSI_THR_BM_THR, 7));
 
 	if ((error = ops->set_synth(sc, c, extc)) != 0) {
-		printf("%s: could not set channel\n", ic->ic_name);
+		device_printf(sc->sc_dev, "could not set channel\n");
 		return (error);
 	}
 //	sc->curchan = c;
@@ -2766,8 +2764,7 @@ athn_hw_reset(struct athn_softc *sc, struct ieee80211_channel *c,
 	ops->init_baseband(sc);
 
 	if ((error = athn_init_calib(sc, c, extc)) != 0) {
-		printf("%s: could not initialize calibration\n",
-			 ic->ic_name);
+		device_printf(sc->sc_dev, "could not initialize calibration\n");
 		return (error);
 	}
 
