@@ -568,6 +568,31 @@ tr_setup:
 	return;
 }
 
+/*
+ * The device stopped answering while it is being detached. The USB stack
+ * also detaches a device that is still marked attached, when it resets or
+ * re-enumerates it, for example after its port lost power. athn_usb_detach()
+ * then cannot tell whether the device is still present causing each firmware
+ * command would wait for its full timeout. Now, the first command that fails
+ * during detach marks the device as gone and every later command returns at
+ * once.
+ */
+static void
+athn_usb_gone(struct athn_usb_softc *usc, const char *why)
+{
+	struct athn_softc *sc = &usc->sc_sc;
+
+	ATHN_LOCK_ASSERT(sc);
+	if (usc->detach_state == ATHN_USB_DETACH_NONE || !sc->sc_attached)
+		return;
+	device_printf(sc->sc_dev,
+	    "device does not answer (%s), skipping the hardware shutdown\n",
+	    why);
+	sc->sc_attached = 0;
+	cv_broadcast(&usc->cv_cmd);
+	cv_broadcast(&usc->cv_msg);
+}
+
 /* FreeBSD additions */
 void
 athn_usb_intr_tx_callback(struct usb_xfer *xfer, usb_error_t error)
@@ -608,10 +633,13 @@ athn_usb_intr_tx_callback(struct usb_xfer *xfer, usb_error_t error)
 //		usbd_transfer_submit(xfer);
 		break;
 	default: /* Error */
-		if (error != USB_ERR_CANCELLED)
+		if (error != USB_ERR_CANCELLED) {
 			device_printf(usc->sc_sc.sc_dev,
 			    "intr tx error: %s (len %d)\n",
 			    usbd_errstr(error), data->buflen);
+			/* The command did not reach the firmware. */
+			athn_usb_gone(usc, usbd_errstr(error));
+		}
 		break;
 	}
 
@@ -2313,10 +2341,9 @@ athn_usb_wmi_xcmd(struct athn_usb_softc *usc, uint16_t cmd_id, void *ibuf,
 	struct ar_wmi_cmd_hdr *wmi;
 	int error;
 
-	if (!sc->sc_attached) {
-		printf("Exiting early 1\n");
+	/* The device is gone, see athn_usb_gone(). */
+	if (!sc->sc_attached)
 		return (ENXIO);
-	}
 	while (usc->wait_cmd_id) {
 		/*
 		 * The previous USB transfer is not done yet. We can't use
@@ -2326,10 +2353,8 @@ athn_usb_wmi_xcmd(struct athn_usb_softc *usc, uint16_t cmd_id, void *ibuf,
 		/* Wait 1 second at most */
 		error = cv_timedwait(&usc->cv_msg, &sc->sc_mtx, ATHN_USB_CMD_TIMEOUT);
 
-		if (!sc->sc_attached) {
-			printf("Returning ENXIO 2\n");
+		if (!sc->sc_attached)
 			return (ENXIO);
-		}
 	}
 
 	htc = (struct ar_htc_frame_hdr *)data->buf;
@@ -2364,7 +2389,10 @@ athn_usb_wmi_xcmd(struct athn_usb_softc *usc, uint16_t cmd_id, void *ibuf,
 		    athn_usb_wmi_cmd_str(cmd_id),
 		    cmd_id);
 		error = ETIMEDOUT;
-		printf("Error would block 3\n");
+		athn_usb_gone(usc, "command time out");
+	} else if (!sc->sc_attached) {
+		/* athn_usb_gone() ended the wait, no reply came. */
+		error = ENXIO;
 	}
 
 	/*
@@ -2420,7 +2448,8 @@ athn_usb_read(struct athn_softc *sc, uint32_t addr)
 		 * under kld_sx (shared), which panics ("excl->share") when this
 		 * runs from detach during kldunload, which holds kld_sx exclusively.
 		 */
-		printf("Returning 0xdeadbeef\n");
+		if (sc->sc_attached)
+			printf("Returning 0xdeadbeef\n");
 		return (0xdeadbeef);
 	}
 
