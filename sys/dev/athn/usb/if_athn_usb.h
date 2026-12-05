@@ -470,7 +470,51 @@ struct athn_usb_tx_data {
 	uint16_t		buflen;
 	struct mbuf		*m;
 	struct ieee80211_node	*ni;
+	uint8_t			txs;	/* Tx status slot of the frame. */
 	STAILQ_ENTRY(athn_usb_tx_data)	next;
+};
+
+/*
+ * Firmware Tx status, as Linux ath9k_htc. A frame takes a status slot when
+ * it is queued, and the slot number goes into the cookie of its Tx header.
+ * The firmware returns the cookie in the Tx status report of the frame.
+ * The firmware drops reports when its two buffers of AR_HTC_MAX_TX_STATUS
+ * reports are full, so under load some frames wait until
+ * ATHN_USB_TXS_TIMEOUT. Linux has 256 slots (MAX_TX_BUF_NUM) for this, and
+ * the cookie 0xff is kept for a frame without a slot.
+ */
+#define ATHN_USB_TXS_SLOTS	255
+#define ATHN_USB_TXS_NONE	0xff	/* The frame has no slot. */
+/* Time a frame waits for its report, as Linux ATH9K_HTC_TX_TIMEOUT_INTERVAL. */
+#define ATHN_USB_TXS_TIMEOUT	(3 * hz)
+/* Check for frames without a report, as Linux ATH9K_HTC_TX_CLEANUP_INTERVAL. */
+#define ATHN_USB_TXS_INTERVAL	((hz + 19) / 20)
+
+struct athn_usb_txs {
+	struct mbuf		*m;
+	struct ieee80211_node	*ni;
+	TAILQ_ENTRY(athn_usb_txs) q;	/* On txs_q[epid], in send order. */
+	int			ticks;	/* When the USB transfer completed. */
+	uint8_t			state;
+#define ATHN_USB_TXS_FREE	0
+#define ATHN_USB_TXS_QUEUED	1	/* Waiting for its USB transfer. */
+#define ATHN_USB_TXS_WAIT	2	/* Sent, waiting for its report. */
+	uint8_t			epid;
+	uint8_t			have_status;	/* The report came first. */
+	uint8_t			lost;	/* The firmware dropped the report. */
+	struct ar_wmi_evt_txstatus ts;
+};
+
+/* Tx status counters, under dev.athn.N. */
+struct athn_usb_txs_stats {
+	uint64_t		acked;		/* Acknowledged. */
+	uint64_t		noack;		/* Not acknowledged after all retries. */
+	uint64_t		filtered;	/* Filtered by the hardware. */
+	uint64_t		mcast;		/* Group frames, never acknowledged. */
+	uint64_t		lost;		/* Report dropped, counted as sent. */
+	uint64_t		timeout;	/* No report, counted as sent. */
+	uint64_t		unmatched;	/* Report without a waiting frame. */
+	uint64_t		noslot;		/* Frame sent without a slot. */
 };
 
 struct athn_usb_host_cmd {
@@ -584,6 +628,24 @@ struct athn_usb_softc {
 	uint8_t				fw_vif_slots;
 	uint8_t				vif_sta[ATHN_USB_MAX_VAP];
 	uint8_t				vif_addr[ATHN_USB_MAX_VAP][IEEE80211_ADDR_LEN];
+	/*
+	 * A second detach can start while the first one sleeps, see
+	 * athn_usb_detach(). Both run under Giant, which orders them.
+	 */
+	int				detach_state;
+	int				stopping;	/* In athn_usb_stop(). */
+#define ATHN_USB_DETACH_NONE	0
+#define ATHN_USB_DETACH_QUIESCE	1	/* Stopping the device. */
+#define ATHN_USB_DETACH_FREE	2	/* Freeing resources. */
+	int				detach_waiting;	/* An unplug waits. */
+	int				detach_freed;	/* Resources are freed. */
+	/* Firmware Tx status. */
+	struct athn_usb_txs		txs[ATHN_USB_TXS_SLOTS];
+	int				txs_next;
+	/* Slots of each endpoint in send order. The EPID field is 4 bits. */
+	TAILQ_HEAD(, athn_usb_txs)	txs_q[16];
+	struct callout			txs_to;
+	struct athn_usb_txs_stats	txs_stats;
 
 	void				(*node_free)(struct ieee80211_node *);
 	int				sc_key_tasks;
