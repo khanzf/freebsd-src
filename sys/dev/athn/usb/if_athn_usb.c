@@ -482,7 +482,16 @@ tr_setup:
 		}
 		break;
 	default: /* Error */
-		/* Copied from ural */
+		/*
+		 * Put the buffer of the failed transfer back on the inactive
+		 * list. There is only one Rx buffer, so without this the
+		 * resubmit below does not find a buffer, causing Rx to fail.
+		 */
+		data = STAILQ_FIRST(&usc->usc_rx_active);
+		if (data != NULL) {
+			STAILQ_REMOVE_HEAD(&usc->usc_rx_active, next);
+			STAILQ_INSERT_TAIL(&usc->usc_rx_inactive, data, next);
+		}
 		if (error != USB_ERR_CANCELLED) {
 			usbd_xfer_set_stall(xfer);
 			goto tr_setup;
