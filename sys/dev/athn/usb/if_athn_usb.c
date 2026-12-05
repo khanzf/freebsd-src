@@ -58,6 +58,7 @@ __FBSDID("$FreeBSD$");
 #include <dev/usb/usb_core.h>
 #include <dev/usb/usb_busdma.h>
 #include <dev/usb/usb_transfer.h>
+#include <dev/usb/usb_device.h>
 #include "usbdevs.h"
 
 #include <dev/athn/athnreg.h>
@@ -183,7 +184,19 @@ int		athn_usb_key_alloc(struct ieee80211vap *, struct ieee80211_key *,
 void		athn_usb_key_delete_cb(struct athn_usb_softc *, void *);
 void		athn_usb_bcneof(struct usbd_xfer *, void *);
 void		athn_usb_swba(struct athn_usb_softc *);
-void		athn_usb_tx_status(void *, struct ieee80211_node *);
+uint8_t		athn_usb_txs_alloc(struct athn_usb_softc *, uint8_t);
+void		athn_usb_txs_rate(struct athn_usb_softc *,
+		    struct ieee80211_node *, const struct ar_wmi_evt_txstatus *);
+void		athn_usb_txs_complete(struct athn_usb_softc *,
+		    struct ieee80211_node *, struct mbuf *,
+		    const struct ar_wmi_evt_txstatus *);
+void		athn_usb_txs_sent(struct athn_usb_softc *,
+		    struct athn_usb_tx_data *, int);
+void		athn_usb_txs_to(void *);
+void		athn_usb_txs_flush(struct athn_usb_softc *);
+void		athn_usb_txs_sysctl(struct athn_usb_softc *, device_t);
+void		athn_usb_tx_status(struct athn_usb_softc *,
+		    const struct ar_wmi_evt_txstatus *);
 void		athn_usb_rx_wmi_ctrl(struct athn_usb_softc *, uint8_t *, int);
 void		athn_usb_rx_radiotap(struct athn_softc *, struct mbuf *,
 		    struct ar_rx_status *);
@@ -634,7 +647,7 @@ athn_usb_attach(device_t self)
 	struct athn_usb_softc *usc = device_get_softc(self);
 	struct athn_softc *sc = &usc->sc_sc;
 	struct ieee80211com *ic = &sc->sc_ic;
-	int error;
+	int error, i;
 
 	ic->ic_name = device_get_nameunit(self);
 
@@ -671,6 +684,10 @@ athn_usb_attach(device_t self)
 //	TASK_INIT(&usc->cmdq_task, 0, athn_cmdq_cb, sc);
 	TASK_INIT(&usc->usc_task, 0, athn_cmdq_cb, usc);
 	TASK_INIT(&usc->usc_calib_task, 0, athn_usb_calib_task, usc);
+	callout_init_mtx(&usc->txs_to, &sc->sc_mtx, 0);
+	for (i = 0; i < nitems(usc->txs_q); i++)
+		TAILQ_INIT(&usc->txs_q[i]);
+	athn_usb_txs_sysctl(usc, self);
 
 	if (athn_usb_open_pipes(usc, self) != 0)
 		goto fail;
@@ -793,7 +810,7 @@ athn_usb_detach(device_t self)
 	struct athn_usb_softc *usc = device_get_softc(self);
 	struct athn_softc *sc = &usc->sc_sc;
 	struct ieee80211com *ic = &sc->sc_ic;
-	int unplugged;
+	int unplugged, usb_detach;
 
 	/*
 	 * Linux: unplugged = (udev->state == USB_STATE_NOTATTACHED).
@@ -806,6 +823,54 @@ athn_usb_detach(device_t self)
 	 * both bail on it. Same idea as AH_UNPLUGGED in ath9k_wmi_cmd().
 	 */
 	unplugged = (usc->sc_udev == NULL || !usbd_device_attached(usc->sc_udev));
+
+	/*
+	 * newbus holds Giant, not a lock of its own, while it detaches a
+	 * device, and Giant is released whenever this function sleeps. A
+	 * physical unplug during a kldunload or devctl detach therefore
+	 * starts a second detach of the same device while the first one
+	 * sleeps, and both would free the same resources.
+	 *
+	 * Only one detach may free the resources. A detach by the USB stack,
+	 * for an unplug or a reset, must succeed, since the USB stack panics
+	 * otherwise. The USB stack holds the enumeration lock of the device
+	 * while it detaches it, and a kldunload or devctl detach does not.
+	 * So a second detach by the USB stack makes the first one give up
+	 * with EBUSY, waits for it, and then detaches the device itself
+	 * unless the first one already freed everything. The kldunload then
+	 * fails and the module stays loaded, so no detach returns into
+	 * unloaded code. Any other second detach gives up with EBUSY.
+	 */
+	usb_detach = (usc->sc_udev != NULL && usbd_enum_is_locked(usc->sc_udev));
+	if (usc->detach_state != ATHN_USB_DETACH_NONE) {
+		if (!usb_detach)
+			return (EBUSY);
+		usc->detach_waiting = 1;
+		if (usc->detach_state == ATHN_USB_DETACH_QUIESCE) {
+			/*
+			 * End the firmware command waits of the first detach,
+			 * which can take very long if the firmware hangs.
+			 */
+			ATHN_LOCK(sc);
+			sc->sc_attached = 0;
+			cv_broadcast(&usc->cv_cmd);
+			cv_broadcast(&usc->cv_msg);
+			ATHN_UNLOCK(sc);
+		}
+		while (usc->detach_state != ATHN_USB_DETACH_NONE)
+			tsleep(&usc->detach_state, 0, "athndet", hz);
+		usc->detach_waiting = 0;
+		if (usc->detach_freed)
+			return (0);
+		/* A device that is still there gets stopped by this detach. */
+		if (!unplugged) {
+			ATHN_LOCK(sc);
+			sc->sc_attached = 1;
+			ATHN_UNLOCK(sc);
+		}
+	}
+	usc->detach_state = ATHN_USB_DETACH_QUIESCE;
+
 	if (unplugged) {
 		ATHN_LOCK(sc);
 		sc->sc_attached = 0;
@@ -817,10 +882,23 @@ athn_usb_detach(device_t self)
 	 * DRAIN_TXQ_ALL / STOP_RECV, then phy_disable + hw_disable + full
 	 * sleep. Only needed if the interface was brought up.
 	 */
+	/* net80211 may be stopping the device right now, see athn_usb_stop(). */
+	ATHN_LOCK(sc);
+	while (usc->stopping)
+		mtx_sleep(&usc->stopping, &sc->sc_mtx, 0, "athnstop", hz);
+	ATHN_UNLOCK(sc);
 	if (!unplugged && sc->sc_running)
 		athn_usb_stop(sc);
 	else if (!unplugged && (usc->flags & ATHN_USB_FLAG_FW_RUNNING))
 		athn_usb_powerdown(sc);
+	if (usc->detach_waiting)
+		goto yield;
+
+	/* Complete frames that still wait for a firmware Tx report. */
+	ATHN_LOCK(sc);
+	athn_usb_txs_flush(usc);
+	ATHN_UNLOCK(sc);
+	callout_drain(&usc->txs_to);
 
 	/*
 	 * Drop the firmware and send the target back to its ROM bootloader,
@@ -851,6 +929,11 @@ athn_usb_detach(device_t self)
 	cv_broadcast(&usc->cv_cmd);
 	cv_broadcast(&usc->cv_msg);
 	ATHN_UNLOCK(sc);
+
+	/* The device is stopped. From here on resources are freed. */
+	if (usc->detach_waiting)
+		goto yield;
+	usc->detach_state = ATHN_USB_DETACH_FREE;
 
 //	usbd_transfer_unsetup(usc->usc_xfer, ATHN_N_TRANSFERS);
 
@@ -897,7 +980,21 @@ athn_usb_detach(device_t self)
 	mtx_destroy(&sc->sc_mtx);
 	printf("end of destroy\n");
 
+	usc->detach_freed = 1;
+	usc->detach_state = ATHN_USB_DETACH_NONE;
+	if (usc->detach_waiting) {
+		/* The waiting unplug detach completes the newbus detach. */
+		wakeup(&usc->detach_state);
+		return (EBUSY);
+	}
 	return (0);
+
+yield:
+	/* A USB stack detach waits. It detaches the device from the start. */
+	device_printf(self, "detached by the USB stack meanwhile, giving up\n");
+	usc->detach_state = ATHN_USB_DETACH_NONE;
+	wakeup(&usc->detach_state);
+	return (EBUSY);
 }
 
 /*
@@ -1367,10 +1464,15 @@ athn_usb_tx_done(struct athn_usb_softc *usc, struct athn_usb_tx_data *data,
 	ATHN_LOCK_ASSERT(&usc->sc_sc);
 
 	if (data->m != NULL) {
-		/* Frees the mbuf and releases the node reference. */
-		ieee80211_tx_complete(data->ni, data->m, status);
+		if (data->txs != ATHN_USB_TXS_NONE)
+			athn_usb_txs_sent(usc, data, status);
+		else {
+			/* Frees the mbuf and releases the node reference. */
+			ieee80211_tx_complete(data->ni, data->m, status);
+		}
 		data->m = NULL;
 		data->ni = NULL;
+		data->txs = ATHN_USB_TXS_NONE;
 	}
 	STAILQ_INSERT_TAIL(&usc->usc_tx_inactive, data, next);
 }
@@ -1397,6 +1499,8 @@ athn_usb_tx_flush(struct athn_usb_softc *usc)
 		STAILQ_REMOVE_HEAD(&usc->usc_tx_active, next);
 		athn_usb_tx_done(usc, data, 1);
 	}
+	/* Frames that were sent and wait for their firmware report. */
+	athn_usb_txs_flush(usc);
 	/* Frames still waiting for a buffer each hold a node reference. */
 	while ((m = mbufq_dequeue(&sc->sc_snd)) != NULL) {
 		ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
@@ -1428,13 +1532,17 @@ athn_usb_raw_xmit(struct ieee80211_node *ni, struct mbuf *m, const struct ieee80
 	struct ieee80211com *ic = ni->ni_ic;
 	struct athn_usb_softc *usc = ic->ic_softc;
 	struct athn_softc *sc = &usc->sc_sc;
-	struct athn_usb_tx_data *bf;
+	struct athn_usb_tx_data *bf = NULL;
 	int error = 0;
 
 //	printf("raw xmit\n");
 
 	ATHN_LOCK(sc);
-	// XXX printf("The is-running step should be here\n");
+	/* The device is down or being stopped, see athn_usb_stop(). */
+	if (sc->sc_running == 0) {
+		error = ENETDOWN;
+		goto error;
+	}
 
 	/*
 	 * Taken off usc->usc_tx_inactive
@@ -3300,25 +3408,287 @@ athn_usb_swba(struct athn_usb_softc *usc)
 }
 #endif
 
-/* Update current transmit rate for a node based on firmware Tx status. */
-void
-athn_usb_tx_status(void *arg, struct ieee80211_node *ni)
+/*
+ * Firmware Tx status, as Linux ath9k_htc. When the USB transfer of a frame
+ * completes, the frame waits in its status slot until the firmware report
+ * with its cookie arrives, and is then completed with the result. A report
+ * can arrive before the USB completion, so it is kept in the slot until
+ * then.
+ *
+ * The firmware drops reports when its report buffers are full. Each
+ * hardware queue completes its frames in order and the firmware reports
+ * them in that order, so a report also shows that every frame sent before
+ * it on the same endpoint is done. Such a frame without a report counts as
+ * sent, as all frames did before the reports were used. Linux instead
+ * waits for these frames until its timeout. A frame that has no later
+ * report either counts as sent after ATHN_USB_TXS_TIMEOUT.
+ */
+
+/* Legacy rates in 500 kb/s units, in the order of the firmware rate table. */
+static const uint8_t athn_usb_txs_rates[] = {
+	2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108
+};
+
+/*
+ * Take a free status slot for a frame on endpoint epid. Start after the
+ * slot taken last, so a late report does not find a new frame in its slot.
+ */
+uint8_t
+athn_usb_txs_alloc(struct athn_usb_softc *usc, uint8_t epid)
 {
-	printf("%s unimplemented.\n", __func__);
-#if 0
-	struct ar_wmi_evt_txstatus *ts = arg;
-	struct athn_node *an = (struct athn_node *)ni;
-	uint8_t rate_index = (ts->rate & AR_HTC_TXSTAT_RATE);
+	struct athn_usb_txs *txs;
+	int i, slot;
 
-	if (an->sta_index != ts->cookie) /* Tx report for a different node */
-		return;
+	ATHN_LOCK_ASSERT(&usc->sc_sc);
 
+	for (i = 0; i < ATHN_USB_TXS_SLOTS; i++) {
+		slot = (usc->txs_next + i) % ATHN_USB_TXS_SLOTS;
+		txs = &usc->txs[slot];
+		if (txs->state != ATHN_USB_TXS_FREE)
+			continue;
+		txs->state = ATHN_USB_TXS_QUEUED;
+		txs->epid = epid & 0x0f;
+		txs->have_status = 0;
+		txs->lost = 0;
+		TAILQ_INSERT_TAIL(&usc->txs_q[txs->epid], txs, q);
+		usc->txs_next = (slot + 1) % ATHN_USB_TXS_SLOTS;
+		return (slot);
+	}
+	usc->txs_stats.noslot++;
+	return (ATHN_USB_TXS_NONE);
+}
+
+/* Free a status slot. Its frame must have been taken out of it. */
+static void
+athn_usb_txs_free(struct athn_usb_softc *usc, struct athn_usb_txs *txs)
+{
+	TAILQ_REMOVE(&usc->txs_q[txs->epid], txs, q);
+	txs->m = NULL;
+	txs->ni = NULL;
+	txs->state = ATHN_USB_TXS_FREE;
+}
+
+/* Set the Tx rate of a node from the rate in a firmware report. */
+void
+athn_usb_txs_rate(struct athn_usb_softc *usc, struct ieee80211_node *ni,
+    const struct ar_wmi_evt_txstatus *ts)
+{
+	struct ieee80211com *ic = &usc->sc_sc.sc_ic;
+	int idx = ts->rate & AR_HTC_TXSTAT_RATE;
+
+	/* HT rates are MCS indices, legacy rates are rate table indices. */
 	if (ts->flags & AR_HTC_TXSTAT_MCS) {
-		if (isset(ni->ni_rxmcs, rate_index))
-			ni->ni_txmcs = rate_index;
-	} else if (rate_index < ni->ni_rates.rs_nrates)
-		ni->ni_txrate = rate_index;
-#endif
+		ieee80211_node_set_txrate_ht_mcsrate(ni, idx);
+		return;
+	}
+	/* The 5 GHz rate table has no CCK rates, as Linux. */
+	if (IEEE80211_IS_CHAN_5GHZ(ic->ic_curchan))
+		idx += 4;
+	if (idx < nitems(athn_usb_txs_rates))
+		ieee80211_node_set_txrate_dot11rate(ni, athn_usb_txs_rates[idx]);
+}
+
+/*
+ * Complete a frame with its firmware report, or as sent if ts is NULL.
+ * This frees the mbuf and releases the node reference.
+ */
+void
+athn_usb_txs_complete(struct athn_usb_softc *usc, struct ieee80211_node *ni,
+    struct mbuf *m, const struct ar_wmi_evt_txstatus *ts)
+{
+	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+	int status = 0;
+
+	if (ts == NULL) {
+		/* No report. The caller counted the frame. */
+	} else if (IEEE80211_IS_MULTICAST(wh->i_addr1))
+		usc->txs_stats.mcast++;
+	else if (ts->flags & AR_HTC_TXSTAT_FILT) {
+		usc->txs_stats.filtered++;
+		status = 1;
+	} else if (ts->flags & AR_HTC_TXSTAT_ACK) {
+		usc->txs_stats.acked++;
+		athn_usb_txs_rate(usc, ni, ts);
+	} else {
+		usc->txs_stats.noack++;
+		status = 1;
+	}
+	ieee80211_tx_complete(ni, m, status);
+}
+
+/* The USB transfer of a frame with a status slot completed. */
+void
+athn_usb_txs_sent(struct athn_usb_softc *usc, struct athn_usb_tx_data *data,
+    int status)
+{
+	struct athn_usb_txs *txs = &usc->txs[data->txs];
+	struct ar_wmi_evt_txstatus ts;
+
+	if (status != 0) {
+		/* The frame did not reach the device. */
+		athn_usb_txs_free(usc, txs);
+		ieee80211_tx_complete(data->ni, data->m, status);
+	} else if (txs->have_status) {
+		ts = txs->ts;
+		athn_usb_txs_free(usc, txs);
+		athn_usb_txs_complete(usc, data->ni, data->m, &ts);
+	} else if (txs->lost) {
+		athn_usb_txs_free(usc, txs);
+		usc->txs_stats.lost++;
+		athn_usb_txs_complete(usc, data->ni, data->m, NULL);
+	} else {
+		txs->m = data->m;
+		txs->ni = data->ni;
+		txs->ticks = ticks;
+		txs->state = ATHN_USB_TXS_WAIT;
+		if (!callout_pending(&usc->txs_to))
+			callout_reset(&usc->txs_to, ATHN_USB_TXS_INTERVAL,
+			    athn_usb_txs_to, usc);
+	}
+}
+
+/* Complete frames that waited too long for their report. */
+void
+athn_usb_txs_to(void *arg)
+{
+	struct athn_usb_softc *usc = arg;
+	struct athn_usb_txs *txs;
+	struct ieee80211_node *ni;
+	struct mbuf *m;
+	int i, waiting = 0;
+
+	ATHN_LOCK_ASSERT(&usc->sc_sc);
+
+	for (i = 0; i < ATHN_USB_TXS_SLOTS; i++) {
+		txs = &usc->txs[i];
+		if (txs->state != ATHN_USB_TXS_WAIT)
+			continue;
+		if (ticks - txs->ticks < ATHN_USB_TXS_TIMEOUT) {
+			waiting = 1;
+			continue;
+		}
+		m = txs->m;
+		ni = txs->ni;
+		athn_usb_txs_free(usc, txs);
+		usc->txs_stats.timeout++;
+		athn_usb_txs_complete(usc, ni, m, NULL);
+	}
+	if (waiting && !callout_pending(&usc->txs_to))
+		callout_reset(&usc->txs_to, ATHN_USB_TXS_INTERVAL,
+		    athn_usb_txs_to, usc);
+}
+
+/*
+ * Complete every frame that waits for a report and free all slots. Frames
+ * still in a USB transfer must be completed before this.
+ */
+void
+athn_usb_txs_flush(struct athn_usb_softc *usc)
+{
+	struct athn_usb_txs *txs;
+	struct ieee80211_node *ni;
+	struct mbuf *m;
+	int i;
+
+	ATHN_LOCK_ASSERT(&usc->sc_sc);
+
+	callout_stop(&usc->txs_to);
+	for (i = 0; i < ATHN_USB_TXS_SLOTS; i++) {
+		txs = &usc->txs[i];
+		m = txs->m;
+		ni = txs->ni;
+		txs->m = NULL;
+		txs->ni = NULL;
+		txs->state = ATHN_USB_TXS_FREE;
+		if (m != NULL)
+			ieee80211_tx_complete(ni, m, 0);
+	}
+	for (i = 0; i < nitems(usc->txs_q); i++)
+		TAILQ_INIT(&usc->txs_q[i]);
+}
+
+void
+athn_usb_txs_sysctl(struct athn_usb_softc *usc, device_t dev)
+{
+	struct sysctl_ctx_list *ctx = device_get_sysctl_ctx(dev);
+	struct sysctl_oid_list *child =
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev));
+	struct athn_usb_txs_stats *st = &usc->txs_stats;
+
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "txs_acked", CTLFLAG_RD,
+	    &st->acked, 0, "Tx frames acknowledged");
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "txs_noack", CTLFLAG_RD,
+	    &st->noack, 0, "Tx frames not acknowledged after all retries");
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "txs_filtered", CTLFLAG_RD,
+	    &st->filtered, 0, "Tx frames filtered by the hardware");
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "txs_mcast", CTLFLAG_RD,
+	    &st->mcast, 0, "Tx group frames reported");
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "txs_lost", CTLFLAG_RD,
+	    &st->lost, 0, "Tx frames whose report the firmware dropped");
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "txs_timeout", CTLFLAG_RD,
+	    &st->timeout, 0, "Tx frames without a report, counted as sent");
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "txs_unmatched", CTLFLAG_RD,
+	    &st->unmatched, 0, "Tx reports without a waiting frame");
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "txs_noslot", CTLFLAG_RD,
+	    &st->noslot, 0, "Tx frames sent without a status slot");
+}
+
+/* Handle one firmware Tx status report. */
+void
+athn_usb_tx_status(struct athn_usb_softc *usc,
+    const struct ar_wmi_evt_txstatus *ts)
+{
+	struct athn_usb_txs *txs, *t, *tnext;
+	struct ar_wmi_evt_txstatus tsc;
+	struct ieee80211_node *ni;
+	struct mbuf *m;
+	uint8_t epid;
+
+	ATHN_LOCK_ASSERT(&usc->sc_sc);
+
+	epid = (ts->rate & AR_HTC_TXSTAT_EPID) >> AR_HTC_TXSTAT_EPID_SHIFT;
+	if (ts->cookie >= ATHN_USB_TXS_SLOTS) {
+		usc->txs_stats.unmatched++;
+		return;
+	}
+	txs = &usc->txs[ts->cookie];
+	if (txs->state == ATHN_USB_TXS_FREE || txs->epid != epid ||
+	    txs->have_status) {
+		usc->txs_stats.unmatched++;
+		return;
+	}
+
+	/*
+	 * Frames sent before this one on the same endpoint are done, so the
+	 * firmware dropped their reports. Those still in a USB transfer are
+	 * completed when the transfer completes.
+	 */
+	TAILQ_FOREACH_SAFE(t, &usc->txs_q[epid], q, tnext) {
+		if (t == txs)
+			break;
+		if (t->state == ATHN_USB_TXS_QUEUED) {
+			if (!t->have_status)
+				t->lost = 1;
+			continue;
+		}
+		m = t->m;
+		ni = t->ni;
+		athn_usb_txs_free(usc, t);
+		usc->txs_stats.lost++;
+		athn_usb_txs_complete(usc, ni, m, NULL);
+	}
+
+	if (txs->state == ATHN_USB_TXS_QUEUED) {
+		/* The USB completion has not run yet. */
+		txs->ts = *ts;
+		txs->have_status = 1;
+		return;
+	}
+	m = txs->m;
+	ni = txs->ni;
+	tsc = *ts;
+	athn_usb_txs_free(usc, txs);
+	athn_usb_txs_complete(usc, ni, m, &tsc);
 }
 
 void
@@ -3357,41 +3727,17 @@ athn_usb_rx_wmi_ctrl(struct athn_usb_softc *usc, uint8_t *buf, int len)
 		break;
 #endif
 	case AR_WMI_EVT_TXSTATUS: {
-		/*
-		 * Not able to figure out how to replace ic_bss.
-		 * OpenBSD uses ic_bss for "this node". I need a
-		 * way to map that onto the right VAP and node.
-		 */
 		struct ar_wmi_evt_txstatus_list *tsl;
-		int i;
+		int i, n;
 
+		if (len < (int)(sizeof(*wmi) + 1))
+			break;
 		tsl = (struct ar_wmi_evt_txstatus_list *)&wmi[1];
-		for (i = 0; i < tsl->count && i < nitems(tsl->ts); i++) {
-//			struct ieee80211com *ic = &usc->sc_sc.sc_ic;
-//			struct ieee80211_node *ni;
-			//struct athn_node *an = (struct athn_node *)ic->ic_bss;
-//			struct athn_node *an;// = (struct athn_node *)ic->ic_bss;
-			struct ar_wmi_evt_txstatus *ts = &tsl->ts[i];
-			uint8_t qid;
-
-			/* Skip the node we use to send management frames. */
-//			if (ts->cookie == 0)
-//				continue;
-
-			/* Skip Tx reports for non-data frame endpoints. */
-			qid = (ts->rate & AR_HTC_TXSTAT_EPID) >>
-				AR_HTC_TXSTAT_EPID_SHIFT;
-			if (qid != usc->ep_data[WME_AC_BE] &&
-			    qid != usc->ep_data[WME_AC_BK] &&
-			    qid != usc->ep_data[WME_AC_VI] &&
-			    qid != usc->ep_data[WME_AC_VO])
-				continue;
-
-//			if (ts->cookie == an->sta_index)
-//				athn_usb_tx_status(ts, ic->ic_bss);
-//			else
-//				ieee80211_iterate_nodes(ic, athn_usb_tx_status, ts);
-		}
+		/* Only use the reports that fit in the event. */
+		n = (len - (int)sizeof(*wmi) - 1) / (int)sizeof(tsl->ts[0]);
+		n = MIN(n, MIN(tsl->count, nitems(tsl->ts)));
+		for (i = 0; i < n; i++)
+			athn_usb_tx_status(usc, &tsl->ts[i]);
 		break;
 	}
 	case AR_WMI_EVT_FATAL:
@@ -3911,7 +4257,7 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 	uint8_t qid, tid = 0;
 	int hdrlen, padsize;
 	struct athn_vap *avp = (struct athn_vap *)vap;
-	uint8_t node_idx;
+	uint8_t node_idx, epid;
 //	int hasqos, xferlen, error;
 
 	ATHN_LOCK_ASSERT(sc);
@@ -3978,6 +4324,16 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 	else
 		node_idx = usc->vif_sta[avp->index];
 
+	/*
+	 * Take a Tx status slot. Its number goes in the cookie, which the
+	 * firmware returns in the Tx status report of the frame.
+	 */
+	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA)
+		epid = usc->ep_data[qid];
+	else
+		epid = usc->ep_mgmt;
+	data->txs = athn_usb_txs_alloc(usc, epid);
+
 	htc = (struct ar_htc_frame_hdr *)&hdr[1];
 	memset(htc, 0, sizeof(*htc));
 	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA) {
@@ -4024,7 +4380,7 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 			txf->key_idx = 0xff;
 		}
 
-		txf->cookie = node_idx;
+		txf->cookie = data->txs;
 		frm = (uint8_t *)&txf[1];
 	} else {
 //		printf("Last condition\n");
@@ -4039,7 +4395,7 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 		txm->node_idx = node_idx;
 		txm->vif_idx = avp->index;
 		txm->key_idx = 0xff;
-		txm->cookie = node_idx;
+		txm->cookie = data->txs;
 		frm = (uint8_t *)&txm[1];
 	}
 	/*
@@ -4442,12 +4798,48 @@ athn_usb_stop(struct athn_softc *sc)
 	struct athn_usb_softc *usc = (struct athn_usb_softc *)sc;
 	int i;
 	uint8_t sta_index;
+	struct athn_usb_tx_data *data;
 
 	printf("Calling athn_usb_stop\n");
 	if (sc->sc_attached == 0) {
 		printf("Exiting athn_usb_stop because already detached...\n");
 		return;
 	}
+
+	/*
+	 * net80211 stops the device when the last vap goes down, and detach
+	 * stops it too, so two stops can overlap while one of them sleeps.
+	 * One would then power the chip down while the other still sends
+	 * firmware commands, after which the firmware no longer answers.
+	 * Wait for a stop in progress, which leaves nothing to do here.
+	 */
+	ATHN_LOCK(sc);
+	if (usc->stopping) {
+		while (usc->stopping)
+			mtx_sleep(&usc->stopping, &sc->sc_mtx, 0, "athnstop",
+			    hz);
+		ATHN_UNLOCK(sc);
+		return;
+	}
+	usc->stopping = 1;
+
+	/*
+	 * Stop transmitting before the firmware is told to stop, as
+	 * mac80211 stops its queues before ath9k_htc_stop(). Clearing
+	 * sc_running makes athn_usb_start() and athn_usb_raw_xmit() refuse
+	 * new frames. Frames still queued here are dropped, and the transfer
+	 * in flight is allowed to complete, since cancelling it could leave
+	 * a partial frame in the firmware.
+	 */
+	sc->sc_running = 0;
+	while ((data = STAILQ_FIRST(&usc->usc_tx_pending)) != NULL) {
+		STAILQ_REMOVE_HEAD(&usc->usc_tx_pending, next);
+		athn_usb_tx_done(usc, data, 1);
+	}
+	for (i = 0; i < 100 && !STAILQ_EMPTY(&usc->usc_tx_active); i++)
+		mtx_sleep(&usc->usc_tx_active, &sc->sc_mtx, 0, "athntxw",
+		    MAX(1, hz / 100));
+	ATHN_UNLOCK(sc);
 	/*
 	sc->sc_tx_timer = 0;
 	ifp->if_timer = 0;
@@ -4533,6 +4925,11 @@ athn_usb_stop(struct athn_softc *sc)
 	usc->sc_curchan = NULL;
 	sc->sc_running = 0;
 	printf("Setting sc->sc_running = 0\n");
+
+	ATHN_LOCK(sc);
+	usc->stopping = 0;
+	wakeup(&usc->stopping);
+	ATHN_UNLOCK(sc);
 }
 
 static device_method_t athn_usb_methods[] = {
