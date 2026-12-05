@@ -321,34 +321,57 @@ struct athn_node {
 };
 
 /*
- * Adaptive noise immunity state.
+ * Adaptive noise immunity state, as Linux struct ar5416AniState in
+ * drivers/net/wireless/ath/ath9k/ani.h. The values are the ones Linux uses for
+ * the AR9271 and other chips before the AR9300, from ani.h (ATH9K_ANI_*,
+ * the _OLD triggers) and ani.c (ATH9K_ANI_OFDM_DEF_LEVEL and others) in
+ * the same directory.
  */
-#define ATHN_ANI_PERIOD		100
-#define ATHN_ANI_RSSI_THR_HIGH	40
-#define ATHN_ANI_RSSI_THR_LOW	7
+#define ATHN_ANI_PERIOD			300	/* ms of listen time */
+#define ATHN_ANI_OFDM_TRIG_HIGH		500	/* errors per second */
+#define ATHN_ANI_OFDM_TRIG_LOW		200
+#define ATHN_ANI_CCK_TRIG_HIGH		200
+#define ATHN_ANI_CCK_TRIG_LOW		100
+#define ATHN_ANI_OFDM_DEF_LEVEL		3
+#define ATHN_ANI_CCK_DEF_LEVEL		2
+#define ATHN_ANI_SPUR_IMMUNE_LVL	3
+#define ATHN_ANI_FIRSTEP_LVL		2
+#define ATHN_ANI_RSSI_THR_HIGH		40
+#define ATHN_ANI_RSSI_THR_LOW		7
+#define ATHN_RSSI_DUMMY_MARKER		127
+#define ATHN_RSSI_EP_MULTIPLIER		128
+#define ATHN_RSSI_LPF_LEN		10
 struct athn_ani {
-	uint8_t		noise_immunity_level;
+	uint8_t		ofdm_level;
+	uint8_t		cck_level;
 	uint8_t		spur_immunity_level;
 	uint8_t		firstep_level;
 	uint8_t		ofdm_weak_signal;
-	uint8_t		cck_weak_signal;
+	uint8_t		ofdms_turn;
 
 	uint32_t	listen_time;
-
-	uint32_t	ofdm_trig_high;
-	uint32_t	ofdm_trig_low;
-
-	int32_t		cck_trig_high;
-	int32_t		cck_trig_low;
-
-	uint32_t	ofdm_phy_err_base;
-	uint32_t	cck_phy_err_base;
 	uint32_t	ofdm_phy_err_count;
 	uint32_t	cck_phy_err_count;
 
-	uint32_t	cyccnt;
-	uint32_t	txfcnt;
-	uint32_t	rxfcnt;
+	/* Weak signal thresholds from the INI, read after each full reset. */
+	int		m1_thresh_low;
+	int		m2_thresh_low;
+	int		m1_thresh;
+	int		m2_thresh;
+	int		m2_count_thr;
+	int		m2_count_thr_low;
+	int		m1_thresh_low_ext;
+	int		m2_thresh_low_ext;
+	int		m1_thresh_ext;
+	int		m2_thresh_ext;
+
+	/*
+	 * Beacon RSSI of our BSS from Linux ATH_RSSI_LPF() in
+	 * drivers/net/wireless/ath/ath9k/common.h does.
+	 */
+	uint8_t		bssid[IEEE80211_ADDR_LEN];
+	int		last_rssi;
+	int		avg_beacon_rssi;
 };
 
 struct athn_iq_cal {
@@ -458,6 +481,7 @@ struct athn_ops {
 	void	(*set_cck_weak_signal)(struct athn_softc *, int);
 	void	(*set_firstep_level)(struct athn_softc *, int);
 	void	(*set_spur_immunity_level)(struct athn_softc *, int);
+	void	(*ani_cache_ini)(struct athn_softc *);
 };
 
 struct athn_softc {
@@ -689,7 +713,10 @@ struct athn_vap {
 	struct cdev			*cdev; // Used to store character device handlers
 	// Delete this later
 	int		(*newstate)(struct ieee80211vap *, enum ieee80211_state, int);
-	/* Firmware VAP slot (USB), as Linux ath9k_htc_vif index. */
+	/*
+	 * Firmware VAP slot (USB), as the index of Linux struct
+	 * ath9k_htc_vif in drivers/net/wireless/ath/ath9k/htc.h.
+	 */
 	int		index;
 };
 
