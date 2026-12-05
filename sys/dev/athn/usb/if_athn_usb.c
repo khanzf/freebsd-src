@@ -29,6 +29,7 @@
 __FBSDID("$FreeBSD$");
 
 #include <sys/param.h>
+#include <sys/sbuf.h>
 #include <sys/sysctl.h>
 #include <sys/lock.h>
 #include <sys/mutex.h>
@@ -3641,6 +3642,54 @@ athn_usb_txs_flush(struct athn_usb_softc *usc)
 		TAILQ_INIT(&usc->txs_q[i]);
 }
 
+/*
+ * Firmware counters, as the tgt_int_stats, tgt_tx_stats and tgt_rx_stats
+ * files of Linux ath9k_htc in debugfs. The firmware sends them big endian.
+ */
+static int
+athn_usb_fw_stats_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct athn_usb_softc *usc = arg1;
+	struct athn_softc *sc = &usc->sc_sc;
+	uint32_t is[16], ts[16], rs[16];
+	struct sbuf sb;
+	int error;
+
+	memset(is, 0, sizeof(is));
+	memset(ts, 0, sizeof(ts));
+	memset(rs, 0, sizeof(rs));
+	ATHN_LOCK(sc);
+	if (!sc->sc_running) {
+		ATHN_UNLOCK(sc);
+		return (ENXIO);
+	}
+	error = athn_usb_wmi_xcmd(usc, AR_WMI_CMD_INT_STATS, NULL, 0, is);
+	if (error == 0)
+		error = athn_usb_wmi_xcmd(usc, AR_WMI_CMD_TX_STATS, NULL, 0,
+		    ts);
+	if (error == 0)
+		error = athn_usb_wmi_xcmd(usc, AR_WMI_CMD_RX_STATS, NULL, 0,
+		    rs);
+	ATHN_UNLOCK(sc);
+	if (error != 0)
+		return (error);
+
+	sbuf_new_for_sysctl(&sb, NULL, 512, req);
+	sbuf_printf(&sb, "int: rx %u rxorn %u rxeol %u txurn %u txto %u "
+	    "cst %u\n", be32toh(is[0]), be32toh(is[1]), be32toh(is[2]),
+	    be32toh(is[3]), be32toh(is[4]), be32toh(is[5]));
+	sbuf_printf(&sb, "tx: xretries %u fifoerr %u filtered %u "
+	    "timer_exp %u shortretry %u longretry %u qnull %u noskbs %u "
+	    "nobufs %u\n", be32toh(ts[0]), be32toh(ts[1]), be32toh(ts[2]),
+	    be32toh(ts[3]), be32toh(ts[4]), be32toh(ts[5]), be32toh(ts[6]),
+	    be32toh(ts[7]), be32toh(ts[8]));
+	sbuf_printf(&sb, "rx: nobuf %u send %u done %u", be32toh(rs[0]),
+	    be32toh(rs[1]), be32toh(rs[2]));
+	error = sbuf_finish(&sb);
+	sbuf_delete(&sb);
+	return (error);
+}
+
 void
 athn_usb_txs_sysctl(struct athn_usb_softc *usc, device_t dev)
 {
@@ -3665,6 +3714,10 @@ athn_usb_txs_sysctl(struct athn_usb_softc *usc, device_t dev)
 	    &st->unmatched, 0, "Tx reports without a waiting frame");
 	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "txs_noslot", CTLFLAG_RD,
 	    &st->noslot, 0, "Tx frames sent without a status slot");
+	SYSCTL_ADD_PROC(ctx, child, OID_AUTO, "fw_stats",
+	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, usc, 0,
+	    athn_usb_fw_stats_sysctl, "A",
+	    "Firmware interrupt, Tx and Rx counters");
 }
 
 /* Handle one firmware Tx status report. */

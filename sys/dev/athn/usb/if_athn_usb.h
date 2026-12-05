@@ -109,13 +109,13 @@ athn_usb_attach_private(struct athn_usb_softc *usc, int chip)
 #define AR_WMI_CMD_RC_RATE_UPDATE	0x017
 #define AR_WMI_CMD_TARGET_IC_UPDATE	0x018
 #define AR_WMI_CMD_TX_AGGR_ENABLE	0x019
-#define AR_WMI_CMD_TGT_DETACH		0x020
-#define AR_WMI_CMD_NODE_UPDATE		0x021
-#define AR_WMI_CMD_INT_STATS		0x022
-#define AR_WMI_CMD_TX_STATS		0x023
-#define AR_WMI_CMD_RX_STATS		0x024
-#define AR_WMI_CMD_BITRATE_MASK		0x025
-#define AR_WMI_CMD_REG_RMW		0x026
+#define AR_WMI_CMD_TGT_DETACH		0x01a
+#define AR_WMI_CMD_NODE_UPDATE		0x01b
+#define AR_WMI_CMD_INT_STATS		0x01c
+#define AR_WMI_CMD_TX_STATS		0x01d
+#define AR_WMI_CMD_RX_STATS		0x01e
+#define AR_WMI_CMD_BITRATE_MASK		0x01f
+#define AR_WMI_CMD_REG_RMW		0x020
 
 /* Wireless module interface events. */
 #define AR_WMI_EVT_TGT_RDY		0x001
