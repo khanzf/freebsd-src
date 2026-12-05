@@ -62,6 +62,7 @@ __FBSDID("$FreeBSD$");
 #include "usbdevs.h"
 
 #include <dev/athn/athnreg.h>
+#include <dev/athn/ic/ar5008reg.h>
 #include <dev/athn/athnvar.h>
 
 #define ECDA_NUM_AC 4
@@ -231,10 +232,9 @@ void		athn_init_pll(struct athn_softc *,
 int		athn_set_power_awake(struct athn_softc *);
 void		athn_set_power_sleep(struct athn_softc *);
 void		athn_reset_key(struct athn_softc *, int);
-int		athn_set_key(struct ieee80211com *, struct ieee80211_node *,
-		    struct ieee80211_key *);
-void		athn_delete_key(struct ieee80211com *, struct ieee80211_node *,
-		    struct ieee80211_key *);
+int		athn_set_key(struct athn_softc *, enum ieee80211_opmode,
+		    const uint8_t *, const struct ieee80211_key *, int);
+void		athn_delete_key(struct athn_softc *, int);
 void		athn_rx_start(struct athn_softc *);
 void		athn_set_sta_timers(struct athn_softc *);
 void		athn_set_hostap_timers(struct athn_softc *);
@@ -958,6 +958,14 @@ athn_usb_detach(device_t self)
 	sc->sc_attached = 0;
 	ATHN_UNLOCK(sc);
 
+	/*
+	 * athn_usb_stop() normally does this, but it does not run on an
+	 * unplug. Queued frames hold an mbuf and a node reference each.
+	 */
+	ATHN_LOCK(sc);
+	athn_usb_tx_flush(usc);
+	ATHN_UNLOCK(sc);
+
 	/* athn_usb_stop() normally does this; it was skipped on unplug. */
 	m_freem(usc->rx_stream.m);
 	usc->rx_stream.m = NULL;
@@ -967,13 +975,22 @@ athn_usb_detach(device_t self)
 	printf("Freeing buffers 1\n");
 	athn_usb_free_tx_cmd(usc);
 	printf("Freeing buffers 2\n");
-//	athn_usb_free_tx_list(usc);		// Disabling this for now, re-enable it later
+	athn_usb_free_tx_list(usc);
 	printf("Freeing buffers 3\n");
 	athn_usb_free_rx_list(usc);
 	printf("Freeing buffers 4\n");
 
 	printf("ieee80211_ifdetach next\n");
 	ieee80211_ifdetach(ic);
+	/* Freeing the nodes queued commands. */
+	athn_usb_wait_async(usc);
+
+	/*
+	 * athn_detach() is not ported. Of what it frees, only the ROM copy
+	 * that the eeprom code allocated is left here.
+	 */
+	free(sc->eep, M_DEVBUF);
+	sc->eep = NULL;
 	cv_destroy(&usc->cv_cmd);
 	cv_destroy(&usc->cv_msg);
 	printf("Destroy mutex\n");
@@ -1387,6 +1404,8 @@ athn_usb_attachhook(device_t self)
 
 
 	ic->ic_raw_xmit = athn_usb_raw_xmit;
+	/* OpenBSD does CCMP in hardware, the rest is in software. Does Linux do hardware? */
+	ic->ic_cryptocaps = IEEE80211_CRYPTO_AES_CCM;
 	ic->ic_set_channel = athn_usb_set_channel;
 	//ic->ic_scan_mindwell = athn_usb_scan_mindwell;
 	// Attach VAP-specific "stuff"
@@ -1617,6 +1636,9 @@ void
 athn_usb_close_pipes(struct athn_usb_softc *usc)
 {
 	usbd_transfer_unsetup(usc->usc_xfer, ATHN_N_TRANSFERS);
+	/* No transfer uses it anymore, see athn_usb_open_pipes(). */
+	free(usc->ibuf, M_USBDEV);
+	usc->ibuf = NULL;
 }
 
 int
@@ -1661,10 +1683,15 @@ athn_usb_free_rx_list(struct athn_usb_softc *usc)
 	/* NB: Caller must abort pipe first. */
 	for (i = 0; i < ATHN_USB_RX_LIST_COUNT; i++) {
 		data = &usc->rx_data[i];
-		if (data->buf != NULL)
-			free(data->buf, M_USBDEV);
+		/*
+		 * Clear the pointers, since a failed athn_usb_alloc_rx_list()
+		 * calls this and then detach calls it again.
+		 */
+		free(data->buf, M_USBDEV);
+		data->buf = NULL;
 		if (data->ni != NULL)
 			ieee80211_free_node(data->ni);
+		data->ni = NULL;
 	}
 }
 
@@ -1711,8 +1738,9 @@ athn_usb_free_tx_list(struct athn_usb_softc *usc)
 	/* NB: Caller must abort pipe first. */
 	for (i = 0; i < ATHN_USB_TX_LIST_COUNT; i++) {
 		data = &usc->tx_data[i];
-		if (data->buf != NULL)
-			free(data->buf, M_USBDEV);
+		/* Cleared for the same reason as in athn_usb_free_rx_list(). */
+		free(data->buf, M_USBDEV);
+		data->buf = NULL;
 	}
 #if 0
 	int i;
@@ -1750,39 +1778,35 @@ athn_usb_alloc_tx_cmd(struct athn_usb_softc *usc)
 void
 athn_usb_free_tx_cmd(struct athn_usb_softc *usc)
 {
-	printf("Why haven't I done this yet?\n");
-#if 0
-	if (usc->tx_cmd.xfer != NULL)
-		usbd_free_xfer(usc->tx_cmd.xfer);
+	/*
+	 * Both come from malloc() in athn_usb_alloc_tx_cmd(). The xfer field
+	 * holds a plain buffer here, not a USB transfer.
+	 */
+	free(usc->tx_cmd.buf, M_USBDEV);
+	usc->tx_cmd.buf = NULL;
+	free(usc->tx_cmd.xfer, M_USBDEV);
 	usc->tx_cmd.xfer = NULL;
-#endif
 }
 
-//athn_usb_task(void *arg)
 void
 athn_cmdq_cb(void *arg, int pending)
 {
-	// Based on rtwn_cmdq_cb from if_rtwn_task.c
-	printf("athn_cmdq_cb unimplemented\n");
-#if 0
 	struct athn_usb_softc *usc = arg;
+	struct athn_softc *sc = &usc->sc_sc;
 	struct athn_usb_host_cmd_ring *ring = &usc->cmdq;
 	struct athn_usb_host_cmd *cmd;
-	int s;
 
-	/* Process host commands. */
-	s = splusb();
+	ATHN_CMDQ_LOCK(sc);
 	while (ring->next != ring->cur) {
 		cmd = &ring->cmd[ring->next];
-		splx(s);
+		ATHN_CMDQ_UNLOCK(sc);
 		/* Invoke callback. */
 		cmd->cb(usc, cmd->data);
-		s = splusb();
+		ATHN_CMDQ_LOCK(sc);
 		ring->queued--;
 		ring->next = (ring->next + 1) % ATHN_USB_HOST_CMD_RING_COUNT;
 	}
-	splx(s);
-#endif
+	ATHN_CMDQ_UNLOCK(sc);
 }
 
 /* Might move this to athn_do_async */
@@ -1793,37 +1817,39 @@ athn_usb_do_async(struct athn_usb_softc *usc,
 	struct athn_softc *sc = (struct athn_softc *)usc;
 	struct athn_usb_host_cmd_ring *ring = &usc->cmdq;
 	struct athn_usb_host_cmd *cmd;
+	int queued;
 
 	ATHN_CMDQ_LOCK(sc);
 
-	printf("Comes to athn_usb_do_async...verify\n");
-
 	if (ring->queued == ATHN_USB_HOST_CMD_RING_COUNT) {
 		device_printf(sc->sc_dev, "host cmd queue overrun\n");
-		return;	/* XXX */
+		ATHN_CMDQ_UNLOCK(sc);
+		return;
 	}
-	
+
 	cmd = &ring->cmd[ring->cur];
 	cmd->cb = cb;
 	KASSERT(len <= sizeof(cmd->data), ("athn_usb_do_async received overflow data size"));
 	memcpy(cmd->data, arg, len);
 	ring->cur = (ring->cur + 1) % ATHN_USB_HOST_CMD_RING_COUNT;
-
+	queued = ++ring->queued;
 	ATHN_CMDQ_UNLOCK(sc);
 
-	/* If there is no pending command already, schedule a task. */
-	if (++ring->queued == 1)
-		ieee80211_runtask(&sc->sc_ic, &usc->usc_task);
+	/*
+	 * If there is no pending command already, schedule a task. It runs
+	 * on taskqueue_thread, because athn_usb_stop() drains it and may run
+	 * in a task of the net80211 taskqueue.
+	 */
+	if (queued == 1)
+		taskqueue_enqueue(taskqueue_thread, &usc->usc_task);
 
 }
 
 void
 athn_usb_wait_async(struct athn_usb_softc *usc)
 {
-#if 0
 	/* Wait for all queued asynchronous commands to complete. */
-	usb_wait_task(usc->sc_udev, &usc->sc_task);
-#endif
+	taskqueue_drain(taskqueue_thread, &usc->usc_task);
 }
 
 int
@@ -2650,14 +2676,15 @@ athn_usb_newassoc_cb(struct athn_usb_softc *usc, void *arg)
 	struct ieee80211_node *ni = *(void **)arg;
 	struct athn_node *an = (struct athn_node *)ni;
 	struct ieee80211vap *vap = an->vap;
+	struct athn_softc *sc = &usc->sc_sc;
 
-	if (vap->iv_state != IEEE80211_S_RUN)
-		return;
-
+	ATHN_LOCK(sc);
 	/* NB: Node may have left before we got scheduled. */
-	if (an->sta_index != ATHN_USB_NODE_NONE)
+	if (sc->sc_running && vap->iv_state == IEEE80211_S_RUN &&
+	    an->sta_index != ATHN_USB_NODE_NONE)
 		(void)athn_usb_node_set_rates(usc, ni);
-//	ieee80211_release_node(ic, ni);
+	ATHN_UNLOCK(sc);
+	ieee80211_free_node(ni);
 }
 
 struct ieee80211_node *
@@ -3176,155 +3203,133 @@ athn_usb_updateslot_cb(struct athn_usb_softc *usc, void *arg)
 #endif
 }
 
-/*
-int
-athn_usb_key_alloc(struct ieee80211vap *, struct ieee80211_key *, ieee80211_keyix *,
-                            ieee80211_keyix *);
-*/
+CTASSERT(sizeof(struct athn_usb_cmd_key) <=
+    sizeof(((struct athn_usb_host_cmd *)NULL)->data));
 
+/*
+ * Pick the key cache entry of a key, with the rules of OpenBSD
+ * athn_set_key(). As in OpenBSD, only CCMP keys go to the hardware. net80211
+ * already marks keys of other ciphers for software crypto, because
+ * ic_cryptocaps only has CCMP.
+ */
 int
 athn_usb_key_alloc(struct ieee80211vap *vap, struct ieee80211_key *k,
     ieee80211_keyix *keyix, ieee80211_keyix *rxkeyix)
 {
-	printf("%s unimplemented\n", __func__);
-	return 1;
+	struct athn_usb_softc *usc = vap->iv_ic->ic_softc;
+	struct athn_softc *sc = &usc->sc_sc;
+	struct athn_vap *avp = (struct athn_vap *)vap;
+	struct ieee80211_node *ni;
+	int global;
+
+	global = ieee80211_is_key_global(vap, k);
+
+	/*
+	 * OpenBSD has a single vap. These key cache entries are not per vap,
+	 * so the keys of a second vap use software crypto.
+	 */
+	if (avp->index != 0)
+		k->wk_flags |= IEEE80211_KEY_SWCRYPT;
+
+	if (global)
+		*keyix = ieee80211_crypto_get_key_wepidx(vap, k);
+	else if (k->wk_flags & IEEE80211_KEY_SWCRYPT)
+		*keyix = 0;
+	else if (vap->iv_opmode == IEEE80211_M_HOSTAP) {
+		/* A pairwise key is the ni_ucastkey of its node. */
+		ni = __containerof(k, struct ieee80211_node, ni_ucastkey);
+		*keyix = IEEE80211_WEP_NKID + IEEE80211_AID(ni->ni_associd);
+	} else
+		*keyix = IEEE80211_WEP_NKID;
+
+	/* OpenBSD fails the key with ENOSPC here. Use software crypto. */
+	if (!global && !(k->wk_flags & IEEE80211_KEY_SWCRYPT) &&
+	    *keyix >= sc->kc_entries - IEEE80211_WEP_NKID) {
+		k->wk_flags |= IEEE80211_KEY_SWCRYPT;
+		*keyix = 0;
+	}
+	*rxkeyix = *keyix;
+	return (1);
 }
 
 int
 athn_usb_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 {
-#if 0
-	printf("%s unimplemented.\n", __func__);
-	return 0;
-#endif
-#if 1
-	struct ieee80211com *ic = vap->iv_ic;
-	struct ifnet *ifp = vap->iv_ifp;
-	struct athn_usb_softc *usc = ic->ic_softc;
+	struct athn_usb_softc *usc = vap->iv_ic->ic_softc;
 	struct athn_softc *sc = &usc->sc_sc;
-	struct athn_usb_host_cmd_ring *ring = &usc->cmdq;
-	struct athn_usb_host_cmd *cmd;
+	struct athn_usb_cmd_key cmd;
 
-	printf("FARHAN: LOOK HERE\n");
-
-	if (k->wk_flags & IEEE80211_KEY_SWCRYPT) {
-		printf("DEBUG: key not set\n");
-		/* Not for us. */
+	/* Software crypto, nothing to do in the hardware. */
+	if (k->wk_flags & IEEE80211_KEY_SWCRYPT)
 		return (1);
-	}
 
-	/* Defer setting of WEP keys until interface is brought up. */
-	if ((ifp->if_flags & IFF_UP) == 0 ||
-	    (ifp->if_drv_flags & IFF_DRV_RUNNING) == 0) {
-		printf("DEBUG: driver not running\n");
-		return (0);
-	}
+	/* Defer setting of keys until the device is up. */
+	if (!sc->sc_running)
+		return (1);
 
-	KASSERT(sizeof(*k) <= sizeof(cmd->data), ("buffer overflow"));
-
-	ATHN_CMDQ_LOCK(sc);
-	if (ring->queued == ATHN_USB_HOST_CMD_RING_COUNT) {
-		device_printf(sc->sc_dev, "%s: cmdq overflow\n", __func__);
-		ATHN_CMDQ_UNLOCK(sc);
-		printf("DEBUG: overflow\n");
-		return (0);
-	}
-
-	/* Get the latest cmd from the ring and copy the key into it. */
-	cmd = &ring->cmd[ring->cur];
-	memcpy(cmd->data, k, sizeof(*k));
-	cmd->cb = athn_usb_key_set_cb;
-	ring->cur = (ring->cur + 1) % ATHN_USB_HOST_CMD_RING_COUNT;
-	ring->queued++;
-	usc->sc_key_tasks++;
-	ATHN_CMDQ_UNLOCK(sc);
-
-	athn_usb_key_set_cb(usc, cmd->data);
-
-	printf("DEBUG: Key set I think\n");
-	return (1); // FreeBSD does not have the EBUSY mechanism
-#endif
-
-#if 0
-
-	/* Defer setting of WEP keys until interface is brought up. */
-	if ((ic->ic_if.if_flags & (IFF_UP | IFF_RUNNING)) !=
-	    (IFF_UP | IFF_RUNNING))
-		return (0);
-
-	/* Do it in a process context. */
-	cmd.ni = (ni != NULL) ? ieee80211_ref_node(ni) : NULL;
-	cmd.key = k;
-	athn_usb_do_async(usc, athn_usb_set_key_cb, &cmd, sizeof(cmd));
-	usc->sc_key_tasks++;
-	return EBUSY;
-#endif
+	/*
+	 * Writing the key cache sleeps and net80211
+	 * may call this with a lock held.
+	 */
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.key = *k;
+	cmd.opmode = vap->iv_opmode;
+	IEEE80211_ADDR_COPY(cmd.myaddr, vap->iv_myaddr);
+	cmd.group = ieee80211_is_key_global(vap, k);
+	athn_usb_do_async(usc, athn_usb_key_set_cb, &cmd, sizeof(cmd));
+	explicit_bzero(&cmd, sizeof(cmd));
+	return (1);
 }
 
 void
 athn_usb_key_set_cb(struct athn_usb_softc *usc, void *arg)
 {
-	printf("%s unimplemented.\n", __func__);
-#if 0
-	struct ieee80211com *ic = &usc->sc_sc.sc_ic;
+	struct athn_softc *sc = &usc->sc_sc;
 	struct athn_usb_cmd_key *cmd = arg;
-	int s;
+	int error;
 
-	usc->sc_key_tasks--;
-
-	s = splnet();
-	athn_usb_write_barrier(&usc->sc_sc);
-	athn_set_key(ic, cmd->ni, cmd->key);
-	if (usc->sc_key_tasks == 0) {
-		DPRINTF(("marking port %s valid\n",
-		    ether_sprintf(cmd->ni->ni_macaddr)));
-		cmd->ni->ni_port_valid = 1;
-		ieee80211_set_link_state(ic, LINK_STATE_UP);
+	ATHN_LOCK(sc);
+	if (sc->sc_running) {
+		error = athn_set_key(sc, cmd->opmode, cmd->myaddr, &cmd->key,
+		    cmd->group);
+		if (error != 0)
+			device_printf(sc->sc_dev,
+			    "could not set key cache entry %d, error %d\n",
+			    cmd->key.wk_keyix, error);
 	}
-	if (cmd->ni != NULL)
-		ieee80211_release_node(ic, cmd->ni);
-	splx(s);
-#endif
+	ATHN_UNLOCK(sc);
+	explicit_bzero(cmd, sizeof(*cmd));
 }
 
 int
 athn_usb_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *k)
 {
-	printf("%s unimplemented.\n", __func__);
-	return 0;
-#if 0
-	struct athn_usb_softc *usc = ic->ic_softc;
-	struct athn_usb_cmd_key cmd;
+	struct athn_usb_softc *usc = vap->iv_ic->ic_softc;
+	struct athn_softc *sc = &usc->sc_sc;
+	int entry;
 
-	if (!(ic->ic_if.if_flags & IFF_RUNNING) ||
-	    ic->ic_state != IEEE80211_S_RUN)
-		return;	/* Nothing to do. */
+	if (k->wk_flags & IEEE80211_KEY_SWCRYPT)
+		return (1);
 
-	/* Do it in a process context. */
-	cmd.ni = (ni != NULL) ? ieee80211_ref_node(ni) : NULL;
-	cmd.key = k;
-	athn_usb_do_async(usc, athn_usb_delete_key_cb, &cmd, sizeof(cmd));
-#endif
+	/* Nothing to do. athn_usb_init() clears the key cache. */
+	if (!sc->sc_running || k->wk_keyix >= sc->kc_entries)
+		return (1);
+
+	entry = k->wk_keyix;
+	athn_usb_do_async(usc, athn_usb_key_delete_cb, &entry, sizeof(entry));
+	return (1);
 }
 
-#if 0
 void
-athn_usb_key_delete(struct athn_usb_softc *usc, void *arg)
+athn_usb_key_delete_cb(struct athn_usb_softc *usc, void *arg)
 {
-	printf("%s unimplemented.\n", __func__);
-#if 0
-	struct ieee80211com *ic = &usc->sc_sc.sc_ic;
-	struct athn_usb_cmd_key *cmd = arg;
-	int s;
+	struct athn_softc *sc = &usc->sc_sc;
 
-	s = splnet();
-	athn_delete_key(ic, cmd->ni, cmd->key);
-	if (cmd->ni != NULL)
-		ieee80211_release_node(ic, cmd->ni);
-	splx(s);
-#endif
+	ATHN_LOCK(sc);
+	if (sc->sc_running)
+		athn_delete_key(sc, *(int *)arg);
+	ATHN_UNLOCK(sc);
 }
-#endif
 
 #ifndef IEEE80211_STA_ONLY
 void
@@ -4362,19 +4367,15 @@ athn_usb_tx(struct athn_usb_softc *usc, struct ieee80211_node *ni, struct mbuf *
 		}
 
 		if (k != NULL) {
-//			printf("Condition %d UNCOMMENT ME!!!! \n", __LINE__);
-#if 0
-			/* Map 802.11 cipher to hardware encryption type. */
-			if (k->k_cipher == IEEE80211_CIPHER_AES_CCM) {
-				txf->key_type = AR_ENCR_TYPE_AES;
-			} else
-				panic("unsupported cipher");
 			/*
-			 * NB: The key cache entry index is stored in the key
-			 * private field when the key is installed.
+			 * Map 802.11 cipher to hardware encryption type. Only
+			 * CCMP keys are in the hardware, see
+			 * athn_usb_key_alloc(). The firmware writes the packet
+			 * number into the CCMP header that net80211 added.
 			 */
-			txf->key_idx = (uintptr_t)k->k_priv;
-#endif
+			txf->key_type = AR_ENCR_TYPE_AES;
+			/* NB: The key cache entry index is the key index. */
+			txf->key_idx = k->wk_keyix;
 		} else {
 //			printf("Condition %d\n", __LINE__);
 			txf->key_idx = 0xff;
@@ -4859,10 +4860,10 @@ athn_usb_stop(struct athn_softc *sc)
 	callout_drain(&sc->calib_to);
 	taskqueue_drain(taskqueue_thread, &usc->usc_calib_task);
 
-	ATHN_LOCK(sc);
-
-	/* Wait for all async commands to complete. */
+	/* Wait for all async commands to complete. They take the lock. */
 	athn_usb_wait_async(usc);
+
+	ATHN_LOCK(sc);
 
 	/* Disable interrupts, drain, stop recv and flush pending actions */
 	(void)athn_usb_wmi_cmd(usc, AR_WMI_CMD_DISABLE_INTR);

@@ -527,9 +527,16 @@ struct athn_usb_cmd_newstate {
 	int			arg;
 };
 
+/*
+ * A key for athn_usb_key_set_cb(). OpenBSD passes pointers to the node and
+ * the key. net80211 may change or remove the key before the task runs, so
+ * this is a copy, with the vap values that athn_set_key() needs.
+ */
 struct athn_usb_cmd_key {
-	struct ieee80211_node	*ni;
-	struct ieee80211_key	*key;
+	struct ieee80211_key	key;
+	enum ieee80211_opmode	opmode;
+	uint8_t			myaddr[IEEE80211_ADDR_LEN];
+	int			group;
 };
 
 struct athn_usb_aggr_cmd {
