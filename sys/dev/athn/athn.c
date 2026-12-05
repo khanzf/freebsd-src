@@ -98,9 +98,10 @@ int		athn_switch_chan(struct athn_softc *,
 		    struct ieee80211_channel *, struct ieee80211_channel *);
 void		athn_get_delta_slope(uint32_t, uint32_t *, uint32_t *);
 void		athn_reset_key(struct athn_softc *, int);
-int		athn_set_key(struct athn_softc *, enum ieee80211_opmode,
-		    const uint8_t *, const struct ieee80211_key *, int);
-void		athn_delete_key(struct athn_softc *, int);
+int		athn_set_key(struct ieee80211com *, struct ieee80211_node *,
+		    struct ieee80211_key *);
+void		athn_delete_key(struct ieee80211com *, struct ieee80211_node *,
+		    struct ieee80211_key *);
 void		athn_iter_calib(void *, struct ieee80211_node *);
 int		athn_cap_noisefloor(struct athn_softc *, int);
 int		athn_nf_hist_mid(int *, int);
@@ -614,11 +615,8 @@ athn_rx_start(struct athn_softc *sc)
 	 */
 	athn_ani_reset(sc, (ic->ic_flags & IEEE80211_F_SCAN) != 0);
 
-	/*
-	 * Keep HW crypto enabled to copy Linux behavior.
-	 * OpenBSD disables it here and enables it again in athn_set_key().
-	 */
-	AR_CLRBITS(sc, AR_DIAG_SW, AR_DIAG_ENCRYPT_DIS | AR_DIAG_DECRYPT_DIS);
+	/* Disable HW crypto for now. */
+	AR_SETBITS(sc, AR_DIAG_SW, AR_DIAG_ENCRYPT_DIS | AR_DIAG_DECRYPT_DIS);
 
 	/* Start PCU Rx. */
 	AR_CLRBITS(sc, AR_DIAG_SW, AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT);
@@ -1204,38 +1202,43 @@ athn_reset_key(struct athn_softc *sc, int entry)
 }
 
 /*
- * Write a CCMP key to the key cache like OpenBSD athn_set_key() does. The
- * entry is k->wk_keyix, which athn_usb_key_alloc() picks with the rules of
- * OpenBSD: the key id for a group key, IEEE80211_WEP_NKID for the pairwise
- * key of a station, and IEEE80211_WEP_NKID plus the AID for the pairwise key
- * of each station of an access point.
  * Mutex entry state: Locked
  */
 int
-athn_set_key(struct athn_softc *sc, enum ieee80211_opmode opmode,
-    const uint8_t *myaddr, const struct ieee80211_key *k, int group)
+athn_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
+    struct ieee80211_key *k)
 {
+	printf("%s unimplemented...\n", __func__);
+	return 1;
+#if 0
+	struct athn_softc *sc = ic->ic_softc;
 	const uint8_t *key, *addr;
+	uintptr_t entry;
 	uint32_t lo, hi, unicast;
-	int entry;
 
-	ATHN_LOCK_ASSERT(sc);
-
-	/* Ciphers other than CCMP use software crypto. */
-	if (k->wk_cipher->ic_cipher != IEEE80211_CIPHER_AES_CCM)
-		return (EINVAL);
-
-	entry = k->wk_keyix;
-	if (!group) {
-		if (entry >= sc->kc_entries - IEEE80211_WEP_NKID)
-			return (ENOSPC);
-	} else {
-		if (entry >= IEEE80211_WEP_NKID)
-			return (ENOSPC);
+	if (k->k_cipher != IEEE80211_CIPHER_CCMP) {
+		/* Use software crypto for ciphers other than CCMP. */
+		return ieee80211_set_key(ic, ni, k);
 	}
 
+	if (!(k->k_flags & IEEE80211_KEY_GROUP)) {
+#ifndef IEEE80211_STA_ONLY
+		if (ic->ic_opmode == IEEE80211_M_HOSTAP)
+			entry = IEEE80211_WEP_NKID + IEEE80211_AID(ni->ni_associd);
+		else
+#endif
+			entry = IEEE80211_WEP_NKID;
+		if (entry >= sc->kc_entries - IEEE80211_WEP_NKID)
+			return ENOSPC;
+	} else {
+		entry = k->k_id;
+		if (entry >= IEEE80211_WEP_NKID)
+			return ENOSPC;
+	}
+	k->k_priv = (void *)entry;
+
 	/* NB: See note about key cache registers access above. */
-	key = k->wk_key;
+	key = k->k_key;
 
 	AR_WRITE(sc, AR_KEYTABLE_KEY0(entry), LE_READ_4(&key[ 0]));
 	AR_WRITE(sc, AR_KEYTABLE_KEY1(entry), LE_READ_2(&key[ 4]));
@@ -1247,31 +1250,34 @@ athn_set_key(struct athn_softc *sc, enum ieee80211_opmode opmode,
 	AR_WRITE(sc, AR_KEYTABLE_TYPE(entry), AR_KEYTABLE_TYPE_CCM);
 
 	unicast = AR_KEYTABLE_VALID;
-	if (!group) {
-		addr = k->wk_macaddr;
+	if (!(k->k_flags & IEEE80211_KEY_GROUP)) {
+		addr = ni->ni_macaddr;
 		lo = LE_READ_4(&addr[0]);
 		hi = LE_READ_2(&addr[4]);
 		lo = lo >> 1 | hi << 31;
 		hi = hi >> 1;
-	} else if (opmode == IEEE80211_M_HOSTAP) {
-		uint8_t groupaddr[IEEE80211_ADDR_LEN];
-
-		IEEE80211_ADDR_COPY(groupaddr, myaddr);
-		groupaddr[0] |= 0x01;
-		lo = LE_READ_4(&groupaddr[0]);
-		hi = LE_READ_2(&groupaddr[4]);
-		lo = lo >> 1 | hi << 31;
-		hi = hi >> 1;
-		/*
-		 * KEYTABLE_VALID indicates that the address
-		 * is a unicast address which must match the
-		 * transmitter address when decrypting frames.
-		 * Not setting KEYTABLE_VALID allows hardware to
-		 * use this key for multicast frame decryption.
-		 */
-		unicast = 0;
-	} else
-		lo = hi = 0;
+	} else {
+#ifndef IEEE80211_STA_ONLY
+		if (ic->ic_opmode == IEEE80211_M_HOSTAP) {
+			uint8_t groupaddr[ETHER_ADDR_LEN];
+			IEEE80211_ADDR_COPY(groupaddr, ic->ic_macaddr);
+			groupaddr[0] |= 0x01;
+			lo = LE_READ_4(&groupaddr[0]);
+			hi = LE_READ_2(&groupaddr[4]);
+			lo = lo >> 1 | hi << 31;
+			hi = hi >> 1;
+			/*
+			 * KEYTABLE_VALID indicates that the address
+			 * is a unicast address which must match the
+			 * transmitter address when decrypting frames.
+			 * Not setting KEYTABLE_VALID allows hardware to
+			 * use this key for multicast frame decryption.
+			 */
+			unicast = 0;
+		} else
+#endif
+			lo = hi = 0;
+	}
 	AR_WRITE(sc, AR_KEYTABLE_MAC0(entry), lo);
 	AR_WRITE(sc, AR_KEYTABLE_MAC1(entry), hi | unicast);
 
@@ -1282,17 +1288,25 @@ athn_set_key(struct athn_softc *sc, enum ieee80211_opmode opmode,
 
 	AR_WRITE_BARRIER(sc);
 	return (0);
+#endif
 }
 
-/*
- * Remove a CCMP key from the key cache like OpenBSD athn_delete_key().
- * Mutex entry state: Locked
- */
 void
-athn_delete_key(struct athn_softc *sc, int entry)
+athn_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni,
+    struct ieee80211_key *k)
 {
-	ATHN_LOCK_ASSERT(sc);
-	athn_reset_key(sc, entry);
+	printf("%s unimplemented...\n", __func__);
+#if 0
+	struct athn_softc *sc = ic->ic_softc;
+	uintptr_t entry;
+
+	if (k->k_cipher == IEEE80211_CIPHER_CCMP) {
+		entry = (uintptr_t)k->k_priv;
+		athn_reset_key(sc, entry);
+		explicit_bzero(k, sizeof(*k));
+	} else
+		ieee80211_delete_key(ic, ni, k);
+#endif
 }
 
 /*
