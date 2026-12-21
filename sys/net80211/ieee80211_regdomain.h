@@ -115,6 +115,7 @@ enum ISOCountryCode {
 	CTRY_FIJI		= 242,
 	CTRY_FINLAND		= 246,	/* Finland */
 	CTRY_FRANCE		= 250,	/* France */
+	CTRY_FRANCE2		= 255,	/* France (Metropolitan) */
 	CTRY_FRENCH_GUIANA	= 254,
 	CTRY_FRENCH_POLYNESIA	= 258,
 	CTRY_FRENCH_SOUTHERN_TERRITORIES = 260,
@@ -158,6 +159,7 @@ enum ISOCountryCode {
 	CTRY_KIRIBATI		= 296,
 	CTRY_KOREA_NORTH	= 408,	/* North Korea */
 	CTRY_KOREA_ROC		= 410,	/* South Korea */
+	CTRY_KOREA_ROC2		= 411,	/* South Korea (unused in ISO3166, used by Atheros) */
 	CTRY_KUWAIT		= 414,	/* Kuwait */
 	CTRY_KYRGYZSTAN		= 417,
 	CTRY_LAO		= 418,	/* Lao People's Democratic Republic */
