@@ -2080,13 +2080,148 @@ fetchGetHTTP(struct url *URL, const char *flags)
 	return (fetchXGetHTTP(URL, NULL, flags));
 }
 
+/* A PUT body on its way: each write a chunk, the reply read on close */
+struct http_putio {
+	conn_t	*conn;
+	int	 error;		/* errno of a failed write, then all fail */
+};
+
+/* Send buf as one chunk of the body */
+static int
+http_put_writefn(void *v, const char *buf, int len)
+{
+	struct http_putio *io = v;
+	char head[16];
+	int headlen;
+
+	if (io->error != 0) {
+		errno = io->error;
+		return (-1);
+	}
+	if (len <= 0)
+		return (0);
+	headlen = snprintf(head, sizeof(head), "%x\r\n", len);
+	if (fetch_write(io->conn, head, headlen) != headlen ||
+	    fetch_write(io->conn, buf, len) != len ||
+	    fetch_write(io->conn, "\r\n", 2) != 2) {
+		io->error = errno;
+		fetch_syserr();
+		return (-1);
+	}
+	return (len);
+}
+
+/* End the body, then fail unless the server answered 2xx */
+static int
+http_put_closefn(void *v)
+{
+	struct http_putio *io = v;
+	int code, result = -1, val;
+
+	if (io->error == 0) {
+		if (fetch_write(io->conn, "0\r\n\r\n", 5) != 5)
+			fetch_syserr();
+		else {
+			/* This is necessary to flush data out even when on a proxy */
+			val = 0;
+			setsockopt(io->conn->sd, IPPROTO_TCP, TCP_NOPUSH, &val,
+			    sizeof(val));
+			val = 1;
+			setsockopt(io->conn->sd, IPPROTO_TCP, TCP_NODELAY, &val,
+			    sizeof(val));
+			code = http_get_reply(io->conn);
+			if (code >= 200 && code <= 299)
+				result = 0;
+			else
+				http_seterr(code);
+		}
+	}
+	fetch_close(io->conn);
+	free(io);
+	return (result);
+}
+
 /*
  * Store a file by HTTP
  */
 FILE *
-fetchPutHTTP(struct url *URL __unused, const char *flags __unused)
+fetchPutHTTP(struct url *URL, const char *flags)
 {
-	warnx("fetchPutHTTP(): not implemented");
+	char hbuf[MAXHOSTNAMELEN + 7]; // Stores HTTP host variable
+	struct http_putio *io = NULL;
+	struct url *purl;
+	conn_t *conn = NULL;
+	const char *host, *p;
+	FILE *f;
+
+	/* Do the initial connection itself or fail */
+	purl = http_get_proxy(URL, flags);
+	if (!URL->port)
+		URL->port = fetch_default_port(URL->scheme);
+	conn = http_connect(URL, purl, flags);
+	if (conn == NULL)
+		goto ouch;
+
+	/* The port goes in Host line only if it is not the default */
+	host = URL->host;
+	if (URL->port != fetch_default_port(URL->scheme)) {
+		snprintf(hbuf, sizeof(hbuf), "%s:%d", host, URL->port);
+		host = hbuf;
+	}
+	if (CHECK_FLAG('v'))
+		fetch_info("uploading to %s://%s%s", URL->scheme, host,
+		    URL->doc);
+
+	/* Through a proxy, plain http asks for the whole URL */
+	if (purl && strcmp(URL->scheme, SCHEME_HTTPS) != 0) {
+		if (http_cmd(conn, "PUT %s://%s%s HTTP/1.1", URL->scheme, host, URL->doc) == -1)
+			goto ouch;
+	} else if (http_cmd(conn, "PUT %s HTTP/1.1", URL->doc) == -1)
+		goto ouch;
+
+	/* Send the Host line */
+	if (http_cmd(conn, "Host: %s", host) == -1)
+		goto ouch;
+	/* Send the User agent */
+	if ((p = getenv("HTTP_USER_AGENT")) != NULL) {
+		/* No User-Agent if it is set but empty */
+		if (*p != '\0' && http_cmd(conn, "User-Agent: %s", p) == -1)
+			goto ouch;
+	} else if (http_cmd(conn, "User-Agent: %s " _LIBFETCH_VER, getprogname()) == -1)
+		goto ouch;
+
+	/* Send file chunked, close when done */
+	if (http_cmd(conn, "Transfer-Encoding: chunked") == -1 ||
+	    http_cmd(conn, "Connection: close") == -1 ||
+	    http_cmd(conn, "") == -1)
+		goto ouch;
+
+	io = malloc(sizeof(struct http_putio));
+	if (io == NULL) {
+		fetch_syserr();
+		goto ouch;
+	}
+	io->conn = conn;
+	io->error = 0;
+
+	/* Open a stream and set the write/close callsbacks */
+	f = funopen(io, NULL, http_put_writefn, NULL, http_put_closefn);
+	if (f == NULL) {
+		fetch_syserr();
+		goto ouch;
+	}
+	/* Send the body in large chunks rather than BUFSIZ ones */
+	setvbuf(f, NULL, _IOFBF, 64 * 1024);
+	if (purl)
+		fetchFreeURL(purl);
+	return (f);
+
+ouch:
+	free(io);
+	if (purl)
+		fetchFreeURL(purl);
+	if (conn != NULL)
+		fetch_close(conn);
 	return (NULL);
 }
 
