@@ -24,7 +24,7 @@ enum {
 	UATH_INTR_TX,
 	UATH_BULK_RX,
 	UATH_BULK_TX,
-	UATH_N_XFERS = 4,
+	UATH_N_TRANSFER = 4,
 };
 
 #define	UATH_ID_BSS		2	/* Connection ID  */
@@ -195,7 +195,7 @@ struct uath_softc {
 	int				(*sc_newstate)(struct ieee80211com *,
 					    enum ieee80211_state, int);
 
-	struct usb_xfer		*sc_xfer[UATH_N_XFERS];
+	struct usb_xfer		*sc_xfer[UATH_N_TRANSFER];
 	struct uath_cmd			sc_cmd[UATH_CMD_LIST_COUNT];
 	uath_cmdhead			sc_cmd_active;
 	uath_cmdhead			sc_cmd_inactive;

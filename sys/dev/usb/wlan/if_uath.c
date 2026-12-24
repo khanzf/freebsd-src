@@ -192,7 +192,7 @@ static usb_callback_t uath_intr_tx_callback;
 static usb_callback_t uath_bulk_rx_callback;
 static usb_callback_t uath_bulk_tx_callback;
 
-static const struct usb_config uath_usbconfig[UATH_N_XFERS] = {
+static const struct usb_config uath_usbconfig[UATH_N_TRANSFER] = {
 	[UATH_INTR_RX] = {
 		.type = UE_BULK,
 		.endpoint = 0x1,
@@ -349,7 +349,7 @@ uath_attach(device_t dev)
 	mbufq_init(&sc->sc_snd, ifqmaxlen);
 
 	error = usbd_transfer_setup(uaa->device, &iface_index, sc->sc_xfer,
-	    uath_usbconfig, UATH_N_XFERS, sc, &sc->sc_mtx);
+	    uath_usbconfig, UATH_N_TRANSFER, sc, &sc->sc_mtx);
 	if (error) {
 		device_printf(dev, "could not allocate USB transfers, "
 		    "err=%s\n", usbd_errstr(error));
@@ -473,7 +473,7 @@ uath_attach(device_t dev)
 
 fail2:	UATH_UNLOCK(sc);
 	uath_free_cmd_list(sc, sc->sc_cmd);
-fail1:	usbd_transfer_unsetup(sc->sc_xfer, UATH_N_XFERS);
+fail1:	usbd_transfer_unsetup(sc->sc_xfer, UATH_N_TRANSFER);
 fail:
 	return (error);
 }
@@ -511,7 +511,7 @@ uath_detach(device_t dev)
 	callout_drain(&sc->watchdog_ch);
 
 	/* drain USB transfers */
-	for (x = 0; x != UATH_N_XFERS; x++)
+	for (x = 0; x != UATH_N_TRANSFER; x++)
 		usbd_transfer_drain(sc->sc_xfer[x]);
 
 	/* free data buffers */
@@ -522,7 +522,7 @@ uath_detach(device_t dev)
 	UATH_UNLOCK(sc);
 
 	/* free USB transfers and some data buffers */
-	usbd_transfer_unsetup(sc->sc_xfer, UATH_N_XFERS);
+	usbd_transfer_unsetup(sc->sc_xfer, UATH_N_TRANSFER);
 
 	ieee80211_ifdetach(ic);
 	mbufq_drain(&sc->sc_snd);
@@ -1298,7 +1298,7 @@ uath_abort_xfers(struct uath_softc *sc)
 
 	UATH_ASSERT_LOCKED(sc);
 	/* abort any pending transfers */
-	for (i = 0; i < UATH_N_XFERS; i++)
+	for (i = 0; i < UATH_N_TRANSFER; i++)
 		usbd_transfer_stop(sc->sc_xfer[i]);
 }
 

@@ -651,7 +651,7 @@ static const struct {
 	RT5592_CHAN_5GHZ
 };
 
-static const struct usb_config run_config[RUN_N_XFER] = {
+static const struct usb_config run_config[RUN_N_TRANSFER] = {
     [RUN_BULK_TX_BE] = {
 	.type = UE_BULK,
 	.endpoint = UE_ADDR_ANY,
@@ -800,7 +800,7 @@ run_attach(device_t self)
 	iface_index = RT2860_IFACE_INDEX;
 
 	error = usbd_transfer_setup(uaa->device, &iface_index,
-	    sc->sc_xfer, run_config, RUN_N_XFER, sc, &sc->sc_mtx);
+	    sc->sc_xfer, run_config, RUN_N_TRANSFER, sc, &sc->sc_mtx);
 	if (error) {
 		device_printf(self, "could not allocate USB transfers, "
 		    "err=%s\n", usbd_errstr(error));
@@ -954,7 +954,7 @@ run_detach(device_t self)
 	RUN_UNLOCK(sc);
 
 	/* stop all USB transfers */
-	usbd_transfer_unsetup(sc->sc_xfer, RUN_N_XFER);
+	usbd_transfer_unsetup(sc->sc_xfer, RUN_N_TRANSFER);
 
 	RUN_LOCK(sc);
 	sc->ratectl_run = RUN_RATECTL_OFF;
@@ -6316,7 +6316,7 @@ run_init_locked(struct run_softc *sc)
 	sc->sc_flags |= RUN_RUNNING;
 	sc->cmdq_run = RUN_CMDQ_GO;
 
-	for (i = 0; i != RUN_N_XFER; i++)
+	for (i = 0; i != RUN_N_TRANSFER; i++)
 		usbd_xfer_set_stall(sc->sc_xfer[i]);
 
 	usbd_transfer_start(sc->sc_xfer[RUN_BULK_RX]);
@@ -6350,7 +6350,7 @@ run_stop(void *arg)
 
 	RUN_UNLOCK(sc);
 
-	for(i = 0; i < RUN_N_XFER; i++)
+	for(i = 0; i < RUN_N_TRANSFER; i++)
 		usbd_transfer_drain(sc->sc_xfer[i]);
 
 	RUN_LOCK(sc);

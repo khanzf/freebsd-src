@@ -23,14 +23,14 @@ enum {
 	URTW_8187B_BULK_TX_VI,
 	URTW_8187B_BULK_TX_VO,
 	URTW_8187B_BULK_TX_EP12,
-	URTW_8187B_N_XFERS = 7
+	URTW_8187B_N_TRANSFER = 7
 };
 
 enum {
 	URTW_8187L_BULK_RX,
 	URTW_8187L_BULK_TX_LOW,
 	URTW_8187L_BULK_TX_NORMAL,
-	URTW_8187L_N_XFERS = 3
+	URTW_8187L_N_TRANSFER = 3
 };
 
 /* XXX no definition at net80211?  */
@@ -140,7 +140,7 @@ struct urtw_softc {
 	uint8_t				sc_gpio_blinktime;
 	uint8_t				sc_gpio_blinkstate;
 	/* RX/TX */
-	struct usb_xfer		*sc_xfer[URTW_8187B_N_XFERS];
+	struct usb_xfer		*sc_xfer[URTW_8187B_N_TRANSFER];
 #define	URTW_PRIORITY_LOW		0
 #define	URTW_PRIORITY_NORMAL		1
 #define URTW_DATA_TIMEOUT		10000		/* 10 sec  */

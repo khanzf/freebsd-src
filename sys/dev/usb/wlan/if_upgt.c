@@ -196,7 +196,7 @@ static const STRUCT_USB_HOST_ID upgt_devs[] = {
 static usb_callback_t upgt_bulk_rx_callback;
 static usb_callback_t upgt_bulk_tx_callback;
 
-static const struct usb_config upgt_config[UPGT_N_XFERS] = {
+static const struct usb_config upgt_config[UPGT_N_TRANSFER] = {
 	[UPGT_BULK_TX] = {
 		.type = UE_BULK,
 		.endpoint = UE_ADDR_ANY,
@@ -261,7 +261,7 @@ upgt_attach(device_t dev)
 	mbufq_init(&sc->sc_snd, ifqmaxlen);
 
 	error = usbd_transfer_setup(uaa->device, &iface_index, sc->sc_xfer,
-	    upgt_config, UPGT_N_XFERS, sc, &sc->sc_mtx);
+	    upgt_config, UPGT_N_TRANSFER, sc, &sc->sc_mtx);
 	if (error) {
 		device_printf(dev, "could not allocate USB transfers, "
 		    "err=%s\n", usbd_errstr(error));
@@ -371,7 +371,7 @@ upgt_attach(device_t dev)
 
 fail4:	upgt_free_rx(sc);
 fail3:	upgt_free_tx(sc);
-fail2:	usbd_transfer_unsetup(sc->sc_xfer, UPGT_N_XFERS);
+fail2:	usbd_transfer_unsetup(sc->sc_xfer, UPGT_N_TRANSFER);
 fail1:	mtx_destroy(&sc->sc_mtx);
 
 	return (error);
@@ -1954,7 +1954,7 @@ upgt_detach(device_t dev)
 	callout_drain(&sc->sc_watchdog_ch);
 
 	/* drain USB transfers */
-	for (x = 0; x != UPGT_N_XFERS; x++)
+	for (x = 0; x != UPGT_N_TRANSFER; x++)
 		usbd_transfer_drain(sc->sc_xfer[x]);
 
 	/* free data buffers */
@@ -1964,7 +1964,7 @@ upgt_detach(device_t dev)
 	UPGT_UNLOCK(sc);
 
 	/* free USB transfers and some data buffers */
-	usbd_transfer_unsetup(sc->sc_xfer, UPGT_N_XFERS);
+	usbd_transfer_unsetup(sc->sc_xfer, UPGT_N_TRANSFER);
 
 	ieee80211_ifdetach(ic);
 	mbufq_drain(&sc->sc_snd);
@@ -2009,7 +2009,7 @@ upgt_abort_xfers_locked(struct upgt_softc *sc)
 
 	UPGT_ASSERT_LOCKED(sc);
 	/* abort any pending transfers */
-	for (i = 0; i < UPGT_N_XFERS; i++)
+	for (i = 0; i < UPGT_N_TRANSFER; i++)
 		usbd_transfer_stop(sc->sc_xfer[i]);
 }
 

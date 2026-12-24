@@ -261,7 +261,7 @@ enum {
 	MTW_BULK_TX_BK,
 	MTW_BULK_FW_CMD,
 	MTW_BULK_RAW_TX,
-	MTW_N_XFER,
+	MTW_N_TRANSFER,
 };
 #define	MTW_TXCNT	0
 #define	MTW_SUCCESS	1
@@ -306,7 +306,7 @@ struct mtw_softc {
 	uint32_t			cmdq_store;
 	struct mtx                      sc_mtx;
   uint32_t                              sc_mcu_xferlen;
-        struct usb_xfer			*sc_xfer[MTW_N_XFER];
+        struct usb_xfer			*sc_xfer[MTW_N_TRANSFER];
 	uint16_t			asic_ver;
 	uint16_t			asic_rev;
 	uint16_t			mac_ver;

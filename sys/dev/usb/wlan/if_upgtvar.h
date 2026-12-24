@@ -24,7 +24,7 @@ struct upgt_softc;
 enum {
 	UPGT_BULK_RX,
 	UPGT_BULK_TX,
-	UPGT_N_XFERS = 2,
+	UPGT_N_TRANSFER = 2,
 };
 
 #define UPGT_CONFIG_INDEX		0
@@ -458,7 +458,7 @@ struct upgt_softc {
 	uint8_t			 sc_eeprom_freq6_settings;
 
 	/* RX/TX  */
-	struct usb_xfer	*sc_xfer[UPGT_N_XFERS];
+	struct usb_xfer	*sc_xfer[UPGT_N_TRANSFER];
 	int			 sc_rx_no;
 	int			 sc_tx_no;
 	struct upgt_data	 sc_rx_data[UPGT_RX_MAXCOUNT];

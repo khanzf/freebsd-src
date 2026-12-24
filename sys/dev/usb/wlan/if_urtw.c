@@ -519,7 +519,7 @@ static usb_callback_t urtw_bulk_rx_callback;
 static usb_callback_t urtw_bulk_tx_callback;
 static usb_callback_t urtw_bulk_tx_status_callback;
 
-static const struct usb_config urtw_8187b_usbconfig[URTW_8187B_N_XFERS] = {
+static const struct usb_config urtw_8187b_usbconfig[URTW_8187B_N_TRANSFER] = {
 	[URTW_8187B_BULK_RX] = {
 		.type = UE_BULK,
 		.endpoint = 0x83,
@@ -609,7 +609,7 @@ static const struct usb_config urtw_8187b_usbconfig[URTW_8187B_N_XFERS] = {
 	}
 };
 
-static const struct usb_config urtw_8187l_usbconfig[URTW_8187L_N_XFERS] = {
+static const struct usb_config urtw_8187l_usbconfig[URTW_8187L_N_TRANSFER] = {
 	[URTW_8187L_BULK_RX] = {
 		.type = UE_BULK,
 		.endpoint = 0x81,
@@ -816,10 +816,10 @@ urtw_attach(device_t dev)
 
 	if (sc->sc_flags & URTW_RTL8187B) {
 		setup_start = urtw_8187b_usbconfig;
-		n_setup = URTW_8187B_N_XFERS;
+		n_setup = URTW_8187B_N_TRANSFER;
 	} else {
 		setup_start = urtw_8187l_usbconfig;
-		n_setup = URTW_8187L_N_XFERS;
+		n_setup = URTW_8187L_N_TRANSFER;
 	}
 
 	error = usbd_transfer_setup(uaa->device, &iface_index, sc->sc_xfer,
@@ -918,7 +918,7 @@ urtw_attach(device_t dev)
 fail:
 	URTW_UNLOCK(sc);
 	usbd_transfer_unsetup(sc->sc_xfer, (sc->sc_flags & URTW_RTL8187B) ?
-	    URTW_8187B_N_XFERS : URTW_8187L_N_XFERS);
+	    URTW_8187B_N_TRANSFER : URTW_8187L_N_TRANSFER);
 fail0:
 	return (ret);
 }
@@ -944,7 +944,7 @@ urtw_detach(device_t dev)
 	callout_drain(&sc->sc_watchdog_ch);
 
 	n_xfers = (sc->sc_flags & URTW_RTL8187B) ?
-	    URTW_8187B_N_XFERS : URTW_8187L_N_XFERS;
+	    URTW_8187B_N_TRANSFER : URTW_8187L_N_TRANSFER;
 
 	/* prevent further allocations from RX/TX data lists */
 	URTW_LOCK(sc);
@@ -1383,8 +1383,8 @@ urtw_abort_xfers(struct urtw_softc *sc)
 
 	URTW_ASSERT_LOCKED(sc);
 
-	max = (sc->sc_flags & URTW_RTL8187B) ? URTW_8187B_N_XFERS :
-	    URTW_8187L_N_XFERS;
+	max = (sc->sc_flags & URTW_RTL8187B) ? URTW_8187B_N_TRANSFER :
+	    URTW_8187L_N_TRANSFER;
 
 	/* abort any pending transfers */
 	for (i = 0; i < max; i++)

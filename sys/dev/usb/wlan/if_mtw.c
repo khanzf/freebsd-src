@@ -293,7 +293,7 @@ static const int8_t rx_bbp_lna_table[2][2][4] = {
 	}
 };
 
-static const struct usb_config mtw_config[MTW_N_XFER] = {
+static const struct usb_config mtw_config[MTW_N_TRANSFER] = {
 	[MTW_BULK_RX] = {
 		.type = UE_BULK,
 		.endpoint = UE_ADDR_ANY,
@@ -556,7 +556,7 @@ mtw_attach(device_t self)
 	iface_index = 0;
 
 	error = usbd_transfer_setup(uaa->device, &iface_index, sc->sc_xfer,
-	    mtw_config, MTW_N_XFER, sc, &sc->sc_mtx);
+	    mtw_config, MTW_N_TRANSFER, sc, &sc->sc_mtx);
 	if (error) {
 		device_printf(sc->sc_dev,
 		    "could not allocate USB transfers, "
@@ -739,7 +739,7 @@ mtw_detach(device_t self)
 
 
 	/* stop all USB transfers */
-	for (i = 0; i < MTW_N_XFER; i++)
+	for (i = 0; i < MTW_N_TRANSFER; i++)
 		usbd_transfer_drain(sc->sc_xfer[i]);
 
 	MTW_LOCK(sc);
@@ -4616,7 +4616,7 @@ mtw_init_locked(struct mtw_softc *sc)
 
 	sc->sc_flags |= MTW_RUNNING;
 	sc->cmdq_run = MTW_CMDQ_GO;
-	for (i = 0; i != MTW_N_XFER; i++)
+	for (i = 0; i != MTW_N_TRANSFER; i++)
 		usbd_xfer_set_stall(sc->sc_xfer[i]);
 
 	usbd_transfer_start(sc->sc_xfer[MTW_BULK_RX]);
@@ -4650,7 +4650,7 @@ mtw_stop(void *arg)
 
 	MTW_UNLOCK(sc);
 
-	for (i = 0; i < MTW_N_XFER; i++)
+	for (i = 0; i < MTW_N_TRANSFER; i++)
 		usbd_transfer_drain(sc->sc_xfer[i]);
 
 	MTW_LOCK(sc);

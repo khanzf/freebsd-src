@@ -141,7 +141,7 @@ enum {
 	RUN_BULK_TX_HCCA,
 	RUN_BULK_TX_PRIO,
 	RUN_BULK_RX,
-	RUN_N_XFER,
+	RUN_N_TRANSFER,
 };
 
 #define	RUN_EP_QUEUES	RUN_BULK_RX
@@ -229,7 +229,7 @@ struct run_softc {
 #define	RUN_CMDQ_ABORT	0
 #define	RUN_CMDQ_GO	1
 
-	struct usb_xfer			*sc_xfer[RUN_N_XFER];
+	struct usb_xfer			*sc_xfer[RUN_N_TRANSFER];
 
 	struct mbuf			*rx_m;
 
