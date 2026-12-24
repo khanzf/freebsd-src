@@ -335,10 +335,10 @@ There is no default method; the pointer may be NULL in which case
 it will not be used.
 .It Dv ic_update_mcast
 Update hardware for a change in the multicast packet filter.
-The default method prints a console message.
+The default method prints a console message if the system was booted verbose.
 .It Dv ic_update_promisc
 Update hardware for a change in the promiscuous mode setting.
-The default method prints a console message.
+The default method prints a console message if the system was booted verbose.
 .It Dv ic_newassoc
 Update driver/device state for association to a new AP (in station mode)
 or when a new station associates (e.g. in AP mode).

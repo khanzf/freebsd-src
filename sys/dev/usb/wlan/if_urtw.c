@@ -669,7 +669,6 @@ static void		urtw_getradiocaps(struct ieee80211com *, int, int *,
 			   struct ieee80211_channel[]);
 static void		urtw_set_channel(struct ieee80211com *);
 static void		urtw_update_promisc(struct ieee80211com *);
-static void		urtw_update_mcast(struct ieee80211com *);
 static int		urtw_tx_start(struct urtw_softc *,
 			    struct ieee80211_node *, struct mbuf *,
 			    struct urtw_data *, int);
@@ -899,7 +898,6 @@ urtw_attach(device_t dev)
 	ic->ic_vap_create = urtw_vap_create;
 	ic->ic_vap_delete = urtw_vap_delete;
 	ic->ic_update_promisc = urtw_update_promisc;
-	ic->ic_update_mcast = urtw_update_mcast;
 	ic->ic_parent = urtw_parent;
 	ic->ic_transmit = urtw_transmit;
 
@@ -1665,13 +1663,6 @@ urtw_update_promisc(struct ieee80211com *ic)
 	if (sc->sc_flags & URTW_RUNNING)
 		urtw_rx_setconf(sc);
 	URTW_UNLOCK(sc);
-}
-
-static void
-urtw_update_mcast(struct ieee80211com *ic)
-{
-
-	/* XXX do nothing?  */
 }
 
 static int

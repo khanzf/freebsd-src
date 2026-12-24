@@ -223,7 +223,6 @@ static void		rum_update_slot(struct ieee80211com *);
 static int		rum_wme_update(struct ieee80211com *);
 static void		rum_set_bssid(struct rum_softc *, const uint8_t *);
 static void		rum_set_macaddr(struct rum_softc *, const uint8_t *);
-static void		rum_update_mcast(struct ieee80211com *);
 static void		rum_update_promisc(struct ieee80211com *);
 static void		rum_setpromisc(struct rum_softc *);
 static const char	*rum_get_rf(int);
@@ -567,7 +566,6 @@ rum_attach(device_t self)
 	ic->ic_vap_delete = rum_vap_delete;
 	ic->ic_updateslot = rum_update_slot;
 	ic->ic_wme.wme_update = rum_wme_update;
-	ic->ic_update_mcast = rum_update_mcast;
 
 	ieee80211_radiotap_attach(ic,
 	    &sc->sc_txtap.wt_ihdr, sizeof(sc->sc_txtap),
@@ -2379,12 +2377,6 @@ rum_update_promisc(struct ieee80211com *ic)
 	if (sc->sc_running)
 		rum_setpromisc(sc);
 	RUM_UNLOCK(sc);
-}
-
-static void
-rum_update_mcast(struct ieee80211com *ic)
-{
-	/* Ignore. */
 }
 
 static const char *

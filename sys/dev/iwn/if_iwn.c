@@ -253,7 +253,6 @@ static int	iwn_add_broadcast_node(struct iwn_softc *, int);
 static int	iwn_updateedca(struct ieee80211com *);
 static void	iwn_set_promisc(struct iwn_softc *);
 static void	iwn_update_promisc(struct ieee80211com *);
-static void	iwn_update_mcast(struct ieee80211com *);
 static void	iwn_set_led(struct iwn_softc *, uint8_t, uint8_t, uint8_t);
 static int	iwn_set_critical_temp(struct iwn_softc *);
 static int	iwn_set_timing(struct iwn_softc *, struct ieee80211_node *);
@@ -670,7 +669,6 @@ iwn_attach(device_t dev)
 	ic->ic_newassoc = iwn_newassoc;
 	ic->ic_wme.wme_update = iwn_updateedca;
 	ic->ic_update_promisc = iwn_update_promisc;
-	ic->ic_update_mcast = iwn_update_mcast;
 	ic->ic_scan_start = iwn_scan_start;
 	ic->ic_scan_end = iwn_scan_end;
 	ic->ic_set_channel = iwn_set_channel;
@@ -5584,12 +5582,6 @@ iwn_update_promisc(struct ieee80211com *ic)
 		    __func__, error);
 	}
 	IWN_UNLOCK(sc);
-}
-
-static void
-iwn_update_mcast(struct ieee80211com *ic)
-{
-	/* Ignore */
 }
 
 static void

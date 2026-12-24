@@ -604,7 +604,6 @@ static void	iwx_vap_delete(struct ieee80211vap *);
 static void	iwx_parent(struct ieee80211com *);
 static void	iwx_scan_start(struct ieee80211com *);
 static void	iwx_scan_end(struct ieee80211com *);
-static void	iwx_update_mcast(struct ieee80211com *ic);
 static void	iwx_scan_curchan(struct ieee80211_scan_state *, unsigned long);
 static void	iwx_scan_mindwell(struct ieee80211_scan_state *);
 static void	iwx_set_channel(struct ieee80211com *);
@@ -10144,7 +10143,6 @@ iwx_attach_hook(void *self)
 	ic->ic_scan_start = iwx_scan_start;
 	ic->ic_scan_end = iwx_scan_end;
 	ic->ic_update_promisc = iwx_update_promisc;
-	ic->ic_update_mcast = iwx_update_mcast;
 	ic->ic_getradiocaps = iwx_init_channel_map;
 
 	ic->ic_set_channel = iwx_set_channel;
@@ -10885,11 +10883,6 @@ iwx_scan_start(struct ieee80211com *ic)
 		ieee80211_cancel_scan(vap);
 
 	return;
-}
-
-static void
-iwx_update_mcast(struct ieee80211com *ic)
-{
 }
 
 static void

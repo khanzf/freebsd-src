@@ -247,7 +247,6 @@ static void mtw_set_bssid(struct mtw_softc *, const uint8_t *);
 static void mtw_set_macaddr(struct mtw_softc *, const uint8_t *);
 static void mtw_updateslot(struct ieee80211com *);
 static void mtw_updateslot_cb(void *);
-static void mtw_update_mcast(struct ieee80211com *);
 static int mtw_phy_get_rx_signal(struct mtw_softc *, const struct mtw_rxwi *);
 static void mtw_update_promisc_locked(struct mtw_softc *);
 static void mtw_update_promisc(struct ieee80211com *);
@@ -678,7 +677,6 @@ mtw_attach(device_t self)
 	ic->ic_getradiocaps = mtw_getradiocaps;
 	ic->ic_node_alloc = mtw_node_alloc;
 	ic->ic_newassoc = mtw_newassoc;
-	ic->ic_update_mcast = mtw_update_mcast;
 	ic->ic_updateslot = mtw_updateslot;
 	ic->ic_wme.wme_update = mtw_wme_update;
 	ic->ic_raw_xmit = mtw_raw_xmit;
@@ -4135,11 +4133,6 @@ mtw_updateslot_cb(void *arg)
 	tmp &= ~0xff;
 	tmp |= IEEE80211_GET_SLOTTIME(ic);
 	mtw_write(sc, MTW_BKOFF_SLOT_CFG, tmp);
-}
-
-static void
-mtw_update_mcast(struct ieee80211com *ic)
-{
 }
 
 /**

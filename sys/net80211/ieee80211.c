@@ -255,21 +255,24 @@ static void
 null_update_mcast(struct ieee80211com *ic)
 {
 
-	ic_printf(ic, "need multicast update callback\n");
+	if (bootverbose)
+		ic_printf(ic, "need multicast update callback\n");
 }
 
 static void
 null_update_promisc(struct ieee80211com *ic)
 {
 
-	ic_printf(ic, "need promiscuous mode update callback\n");
+	if (bootverbose)
+		ic_printf(ic, "need promiscuous mode update callback\n");
 }
 
 static void
 null_update_chw(struct ieee80211com *ic)
 {
 
-	ic_printf(ic, "%s: need callback\n", __func__);
+	if (bootverbose)
+		ic_printf(ic, "need channel width update callback\n");
 }
 
 static LIST_HEAD(, ieee80211com) ic_head = LIST_HEAD_INITIALIZER(ic_head);

@@ -419,7 +419,6 @@ static void	iwm_vap_delete(struct ieee80211vap *);
 static void	iwm_xmit_queue_drain(struct iwm_softc *);
 static void	iwm_scan_start(struct ieee80211com *);
 static void	iwm_scan_end(struct ieee80211com *);
-static void	iwm_update_mcast(struct ieee80211com *);
 static void	iwm_set_channel(struct ieee80211com *);
 static void	iwm_scan_curchan(struct ieee80211_scan_state *, unsigned long);
 static void	iwm_scan_mindwell(struct ieee80211_scan_state *);
@@ -6856,7 +6855,6 @@ iwm_preinit(void *arg)
 	ic->ic_node_alloc = iwm_node_alloc;
 	ic->ic_scan_start = iwm_scan_start;
 	ic->ic_scan_end = iwm_scan_end;
-	ic->ic_update_mcast = iwm_update_mcast;
 	ic->ic_getradiocaps = iwm_init_channel_map;
 	ic->ic_set_channel = iwm_set_channel;
 	ic->ic_scan_curchan = iwm_scan_curchan;
@@ -7014,11 +7012,6 @@ iwm_scan_end(struct ieee80211com *ic)
 	 * when we have already started the next scan.
 	 */
 	taskqueue_cancel(ic->ic_tq, &sc->sc_es_task, NULL);
-}
-
-static void
-iwm_update_mcast(struct ieee80211com *ic)
-{
 }
 
 static void

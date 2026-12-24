@@ -222,7 +222,6 @@ static void	wpi_del_node(struct wpi_softc *, struct ieee80211_node *);
 static int	wpi_updateedca(struct ieee80211com *);
 static void	wpi_set_promisc(struct wpi_softc *);
 static void	wpi_update_promisc(struct ieee80211com *);
-static void	wpi_update_mcast(struct ieee80211com *);
 static void	wpi_set_led(struct wpi_softc *, uint8_t, uint8_t, uint8_t);
 static int	wpi_set_timing(struct wpi_softc *, struct ieee80211_node *);
 static void	wpi_power_calibration(struct wpi_softc *);
@@ -508,7 +507,6 @@ wpi_attach(device_t dev)
 	ic->ic_node_free = wpi_node_free;
 	ic->ic_wme.wme_update = wpi_updateedca;
 	ic->ic_update_promisc = wpi_update_promisc;
-	ic->ic_update_mcast = wpi_update_mcast;
 	ic->ic_newassoc = wpi_newassoc;
 	ic->ic_scan_start = wpi_scan_start;
 	ic->ic_scan_end = wpi_scan_end;
@@ -3589,12 +3587,6 @@ wpi_update_promisc(struct ieee80211com *ic)
 		    __func__);
 	}
 	WPI_RXON_UNLOCK(sc);
-}
-
-static void
-wpi_update_mcast(struct ieee80211com *ic)
-{
-	/* Ignore */
 }
 
 static void
